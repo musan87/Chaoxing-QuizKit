@@ -1,18 +1,18 @@
 from __future__ import annotations
 
 import os
+import re
 import subprocess
 import sys
 import threading
 from dataclasses import replace
-from typing import Dict, List, Optional
+from typing import Dict, List, Optional, Set
 
 from loguru import logger
-from textual import on, work
+from textual import events, on, work
 from textual.app import App, ComposeResult
 from textual.binding import Binding
-from textual.containers import Container, Horizontal, Vertical, VerticalScroll
-from textual.screen import ModalScreen
+from textual.containers import Container, Horizontal, VerticalScroll
 from textual.widgets import (
     Button,
     Checkbox,
@@ -31,23 +31,89 @@ from textual.widgets import (
     TextArea,
 )
 
+from chaoxing_client import ChaoxingClient, ExportCancelledError, SessionExpiredError
 from config import (
+    __version__,
     AppConfig,
     load_config,
     parse_and_validate_yaml,
     render_commented_yaml,
     save_config,
 )
-from exporter import export_questions, load_history
-from chaoxing_client import ChaoxingClient, ExportCancelledError
+from exporter import (
+    clear_history,
+    convert_json_file,
+    delete_history_entry,
+    export_questions,
+    load_history,
+)
+from tui_modals import (
+    FORMAT_LABELS,
+    BatchExportModal,
+    ExportScopeModal,
+    JsonConvertModal,
+    LoginModal,
+)
 
-FORMAT_LABELS = [
-    ("TXT 文本 (.txt)", "txt"),
-    ("Markdown (.md)", "md"),
-    ("Word 文档 (.docx)", "docx"),
-    ("PDF 文档 (.pdf)", "pdf"),
-    ("JSON 数据 (.json)", "json"),
+__all__ = [
+    "FORMAT_LABELS",
+    "LoginModal",
+    "ExportScopeModal",
+    "BatchExportModal",
+    "JsonConvertModal",
+    "QuizKitApp",
+    "run_tui",
+    "setup_file_logging",
+    "_sanitize_log_message",
 ]
+
+_PHONE_RE = re.compile(r"(?<!\d)(1[3-9]\d)\d{4}(\d{4})(?!\d)")
+_KV_SECRET_RE = re.compile(
+    r"(?i)\b(password|passwd|pwd|openc|enc)\s*=\s*([^\s&;,\"']+)"
+)
+_COOKIE_HEADER_RE = re.compile(r"(?i)\b(cookie)\s*:\s*([^\r\n]+)")
+
+
+def _sanitize_log_message(message: str) -> str:
+    """对日志文本中的手机号、密码、Cookie 和鉴权令牌做防御性脱敏。"""
+    text = str(message or "")
+    text = _COOKIE_HEADER_RE.sub(r"\1: ***", text)
+    text = _KV_SECRET_RE.sub(r"\1=***", text)
+    text = _PHONE_RE.sub(r"\1****\2", text)
+    return text
+
+
+def setup_file_logging(log_dir: str = "logs") -> None:
+    """配置脱敏滚动日志文件；若目录只读则静默降级为无日志落盘。"""
+    logger.remove()
+    try:
+        os.makedirs(log_dir, exist_ok=True)
+        log_file = os.path.join(log_dir, "quizkit.log")
+
+        def _fmt(record: dict) -> str:
+            safe_msg = (
+                _sanitize_log_message(record.get("message", ""))
+                .replace("{", "{{")
+                .replace("}", "}}")
+            )
+            return (
+                "{time:YYYY-MM-DD HH:mm:ss.SSS} | {level: <7} | "
+                "{name}:{function}:{line} - "
+                + safe_msg
+                + "\n{exception}"
+            )
+
+        logger.add(
+            log_file,
+            level="INFO",
+            rotation="2 MB",
+            retention=3,
+            encoding="utf-8",
+            enqueue=True,
+            format=_fmt,
+        )
+    except OSError:
+        pass
 
 
 def _open_local_path(path: str) -> None:
@@ -62,394 +128,11 @@ def _open_local_path(path: str) -> None:
         subprocess.Popen(["xdg-open", abs_path])
 
 
-class LoginModal(ModalScreen[Optional[tuple]]):
-    """启动登录弹窗：每次启动手动输入手机号和密码，不在本地保存任何凭证。"""
-
-    BINDINGS = [Binding("escape", "quit_app", "退出")]
-
-    CSS = """
-    LoginModal {
-        align: center middle;
-    }
-    #login-box {
-        width: 62;
-        max-width: 92%;
-        height: auto;
-        max-height: 95%;
-        overflow-y: auto;
-        border: thick $primary;
-        background: $surface;
-        padding: 1 2;
-    }
-    #login-title {
-        text-style: bold;
-        color: $accent;
-        margin-bottom: 1;
-    }
-    #login-tip {
-        color: $text-muted;
-        margin-bottom: 1;
-    }
-    .login-label {
-        margin-top: 1;
-    }
-    #login-status {
-        margin-top: 1;
-        color: $warning;
-        min-height: 1;
-    }
-    #login-buttons {
-        margin-top: 1;
-        height: auto;
-        align-horizontal: right;
-    }
-    #login-buttons Button {
-        margin-left: 1;
-    }
-    """
-
-    def __init__(self, cfg: AppConfig):
-        super().__init__()
-        self.cfg = cfg
-
-    def compose(self) -> ComposeResult:
-        with Container(id="login-box"):
-            yield Static("Chaoxing-QuizKit · 登录", id="login-title")
-            yield Static("出于安全考虑，程序不会保存密码或 Cookie，每次启动需手动登录。", id="login-tip")
-            yield Label("手机号", classes="login-label")
-            yield Input(placeholder="请输入学习通绑定的手机号", id="login-user")
-            yield Label("密码", classes="login-label")
-            yield Input(placeholder="请输入登录密码", password=True, id="login-pass")
-            yield Static("", id="login-status")
-            with Horizontal(id="login-buttons"):
-                yield Button("退出", id="btn-login-exit")
-                yield Button("登录并加载课程", variant="primary", id="btn-login-submit")
-
-    def on_mount(self) -> None:
-        self.query_one("#login-user", Input).focus()
-
-    @on(Input.Submitted, "#login-user")
-    def _focus_password(self) -> None:
-        self.query_one("#login-pass", Input).focus()
-
-    @on(Input.Submitted, "#login-pass")
-    def _submit_from_pass(self) -> None:
-        self._trigger_login()
-
-    @on(Button.Pressed, "#btn-login-exit")
-    def action_quit_app(self) -> None:
-        self.dismiss(None)
-
-    @on(Button.Pressed, "#btn-login-submit")
-    def _on_submit_click(self) -> None:
-        self._trigger_login()
-
-    def _trigger_login(self) -> None:
-        username = self.query_one("#login-user", Input).value.strip()
-        password = self.query_one("#login-pass", Input).value
-        status = self.query_one("#login-status", Static)
-        if not username or not password:
-            status.update("请输入手机号和密码")
-            return
-        btn = self.query_one("#btn-login-submit", Button)
-        btn.disabled = True
-        status.update("正在登录并获取课程列表，请稍候...")
-        self._do_login(username, password)
-
-    @work(thread=True)
-    def _do_login(self, username: str, password: str) -> None:
-        try:
-            client = ChaoxingClient(timeout=self.cfg.request_timeout, proxy=self.cfg.proxy)
-            client.login(username, password)
-            courses = client.get_all_courses()
-
-            def _on_ok():
-                if not self.is_mounted:
-                    return
-                self.dismiss((client, courses))
-
-            self.app.call_from_thread(_on_ok)
-        except Exception as exc:
-            err_msg = str(exc)
-
-            def _on_err(msg: str = err_msg):
-                if not self.is_mounted:
-                    return
-                self.query_one("#btn-login-submit", Button).disabled = False
-                self.query_one("#login-status", Static).update(f"登录失败: {msg}")
-
-            self.app.call_from_thread(_on_err)
-
-
-class ExportScopeModal(ModalScreen[Optional[dict]]):
-    """导出前题库预览与范围/格式设置弹窗。"""
-
-    BINDINGS = [
-        Binding("escape", "cancel_modal", "取消"),
-        Binding("ctrl+s", "confirm_export", "确认导出"),
-    ]
-
-    CSS = """
-    ExportScopeModal {
-        align: center middle;
-    }
-    #scope-box {
-        width: 92%;
-        max-width: 96;
-        height: 92%;
-        layout: vertical;
-        border: thick $primary;
-        background: $surface;
-        padding: 1 2;
-    }
-    #scope-title {
-        text-style: bold;
-        color: $accent;
-        height: auto;
-        margin-bottom: 1;
-    }
-    #scope-summary {
-        border: round $panel;
-        padding: 0 1;
-        height: auto;
-        margin-bottom: 1;
-        min-height: 3;
-    }
-    #scope-scroll {
-        height: 1fr;
-    }
-    .sec-title {
-        text-style: bold;
-        margin-top: 1;
-        color: $primary;
-    }
-    #modal-range-list {
-        height: 8;
-        border: round $panel;
-        margin-top: 1;
-    }
-    #modal-range-actions {
-        height: auto;
-        margin-top: 1;
-    }
-    #modal-range-actions Button {
-        margin-right: 1;
-    }
-    #modal-formats {
-        height: 7;
-        border: round $panel;
-        margin-top: 1;
-    }
-    #modal-toggles {
-        height: auto;
-        margin-top: 1;
-    }
-    #modal-img-hint {
-        color: $text-muted;
-        height: auto;
-        margin-bottom: 1;
-    }
-    #modal-buttons {
-        margin-top: 1;
-        height: auto;
-        align-horizontal: right;
-    }
-    #modal-buttons Button {
-        margin-left: 1;
-    }
-    """
-
-    def __init__(self, client: ChaoxingClient, course: dict, cfg: AppConfig):
-        super().__init__()
-        self.client = client
-        self.course = course
-        self.cfg = cfg
-        self.preview_data: Optional[dict] = None
-
-    def compose(self) -> ComposeResult:
-        with Container(id="scope-box"):
-            yield Static(
-                f"题库预览与导出配置 · {self.course['name']} (ID: {self.course['course_id']})",
-                id="scope-title",
-            )
-            yield Static("正在加载自测题库统计与章节目录...", id="scope-summary")
-            with VerticalScroll(id="scope-scroll"):
-                yield Label("导出范围模式", classes="sec-title")
-                yield Select(
-                    [
-                        ("全部题目（推荐）", "all"),
-                        ("按章节勾选", "chapters"),
-                        ("按题型勾选", "types"),
-                        ("按难度勾选", "easy"),
-                    ],
-                    value=self.cfg.default_range_mode,
-                    id="modal-range-mode",
-                )
-                with Horizontal(id="modal-range-actions"):
-                    yield Button("全选当前列表", id="btn-range-all", compact=True)
-                    yield Button("清空当前列表", id="btn-range-none", compact=True)
-                yield SelectionList(id="modal-range-list")
-                yield Label("本次导出格式（已预填全局配置）", classes="sec-title")
-                yield SelectionList(
-                    *[(label, val, val in self.cfg.export_formats) for label, val in FORMAT_LABELS],
-                    id="modal-formats",
-                )
-                with Vertical(id="modal-toggles"):
-                    yield Checkbox("同时生成无答案刷题版", value=self.cfg.export_no_answer_edition, id="modal-no-answer")
-                    yield Checkbox("下载图片到本地并内嵌文档", value=self.cfg.download_images, id="modal-download-img")
-                    yield Static(
-                        "  · 勾选：下载图片到课程目录 images/，Word/PDF 直接显示图片、Markdown 离线可读（图片多时导出稍慢）\n"
-                        "  · 不勾选：跳过下载、导出更快，但 Word/PDF 仅显示图片链接，Markdown 需联网加载图片",
-                        id="modal-img-hint",
-                    )
-                    yield Checkbox("按分组拆分文件", value=self.cfg.bulk_files, id="modal-bulk-files")
-            with Horizontal(id="modal-buttons"):
-                yield Button("取消 (Esc)", id="btn-scope-cancel")
-                yield Button("确认开始导出 (Ctrl+S)", variant="primary", id="btn-scope-start", disabled=True)
-
-    def on_mount(self) -> None:
-        self._refresh_range_list()
-        self._load_preview()
-
-    @work(thread=True)
-    def _load_preview(self) -> None:
-        try:
-            data = self.client.preview_course(self.course)
-            self.app.call_from_thread(self._apply_preview, data, None)
-        except Exception as exc:
-            self.app.call_from_thread(self._apply_preview, None, str(exc))
-
-    def _apply_preview(self, data: Optional[dict], err: Optional[str]) -> None:
-        if not self.is_mounted:
-            return
-        summary = self.query_one("#scope-summary", Static)
-        start_btn = self.query_one("#btn-scope-start", Button)
-        if err:
-            summary.update(f"[red]加载题库预览失败: {err}[/red]")
-            return
-        self.preview_data = data
-        caps = data.get("capabilities") or {}
-        total = data.get("total") or 0
-        if total <= 0:
-            summary.update("[yellow]该课程未开通自测或自测题库为 0 题，无法导出。[/yellow]")
-            start_btn.disabled = True
-            return
-
-        types_desc = "、".join(f"{it['name']}:{it['count']}" for it in data["types"]) or "无"
-        easy_desc = "、".join(f"{it['name']}:{it['count']}" for it in data["easy"]) or "无"
-        summary.update(
-            f"自测题库总题量：[bold green]{total}[/bold green] 题 | 章节数：{len(data['chapters'])} | 文件夹数：{len(data['dirs'])}\n"
-            f"题型分布：{types_desc}\n"
-            f"难度分布：{easy_desc}"
-        )
-        mode_opts = [("全部题目（推荐）", "all")]
-        if caps.get("chapters", bool(data.get("chapters"))):
-            mode_opts.append(("按章节勾选", "chapters"))
-        if caps.get("types", bool(data.get("types"))):
-            mode_opts.append(("按题型勾选", "types"))
-        if caps.get("easy", bool(data.get("easy"))):
-            mode_opts.append(("按难度勾选", "easy"))
-
-        mode_sel = self.query_one("#modal-range-mode", Select)
-        mode_sel.set_options(mode_opts)
-        valid_modes = {val for _, val in mode_opts}
-        mode_sel.value = self.cfg.default_range_mode if self.cfg.default_range_mode in valid_modes else "all"
-
-        start_btn.disabled = False
-        self._refresh_range_list()
-
-    @on(Select.Changed, "#modal-range-mode")
-    def _on_mode_changed(self) -> None:
-        self._refresh_range_list()
-
-    def _refresh_range_list(self) -> None:
-        mode = str(self.query_one("#modal-range-mode", Select).value)
-        sel_list = self.query_one("#modal-range-list", SelectionList)
-        actions = self.query_one("#modal-range-actions", Horizontal)
-        sel_list.clear_options()
-
-        if mode == "all" or not self.preview_data:
-            sel_list.display = False
-            actions.display = False
-            return
-
-        sel_list.display = True
-        actions.display = True
-        if mode == "chapters":
-            opts = [(f"{c['name']} ({c['count']} 题)", c["name"], True) for c in self.preview_data["chapters"]]
-            sel_list.add_options(opts)
-        elif mode == "types":
-            opts = [(f"{t['name']} ({t['count']} 题)", t["name"], True) for t in self.preview_data["types"]]
-            sel_list.add_options(opts)
-        elif mode == "easy":
-            opts = [(f"{e['name']} ({e['count']} 题)", e["name"], True) for e in self.preview_data["easy"]]
-            sel_list.add_options(opts)
-
-    @on(Button.Pressed, "#btn-range-all")
-    def _select_all_range(self) -> None:
-        self.query_one("#modal-range-list", SelectionList).select_all()
-
-    @on(Button.Pressed, "#btn-range-none")
-    def _deselect_all_range(self) -> None:
-        self.query_one("#modal-range-list", SelectionList).deselect_all()
-
-    @on(Button.Pressed, "#btn-scope-cancel")
-    def action_cancel_modal(self) -> None:
-        self.dismiss(None)
-
-    def action_confirm_export(self) -> None:
-        btn = self.query_one("#btn-scope-start", Button)
-        if not btn.disabled:
-            self._confirm_export()
-
-    @on(Button.Pressed, "#btn-scope-start")
-    def _confirm_export(self) -> None:
-        formats = list(self.query_one("#modal-formats", SelectionList).selected)
-        if not formats:
-            self.app.notify("请至少选择一种导出格式", severity="warning")
-            return
-
-        mode = str(self.query_one("#modal-range-mode", Select).value)
-        scope: dict = {"mode": mode}
-        scope_summary = "全部题目"
-
-        if self.preview_data and mode != "all":
-            chosen = list(self.query_one("#modal-range-list", SelectionList).selected)
-            if not chosen:
-                self.app.notify("当前范围列表未勾选任何项，请至少勾选一项", severity="warning")
-                return
-            if mode == "chapters":
-                scope["chapters"] = chosen
-                scope_summary = f"章节({len(chosen)}个): " + ", ".join(chosen[:3]) + ("..." if len(chosen) > 3 else "")
-            elif mode == "types":
-                type_map = {it["name"]: it for it in self.preview_data["types"]}
-                scope["types"] = [type_map[name] for name in chosen if name in type_map]
-                scope_summary = "题型: " + ", ".join(chosen)
-            elif mode == "easy":
-                easy_map = {it["name"]: it for it in self.preview_data["easy"]}
-                scope["easy"] = [easy_map[name] for name in chosen if name in easy_map]
-                scope_summary = "难度: " + ", ".join(chosen)
-
-        run_cfg = replace(
-            self.cfg,
-            export_formats=formats,
-            export_no_answer_edition=self.query_one("#modal-no-answer", Checkbox).value,
-            download_images=self.query_one("#modal-download-img", Checkbox).value,
-            bulk_files=self.query_one("#modal-bulk-files", Checkbox).value,
-        )
-        self.dismiss({
-            "scope": scope,
-            "scope_summary": scope_summary,
-            "run_cfg": run_cfg,
-            "preview_data": self.preview_data,
-        })
-
-
 class QuizKitApp(App):
     """学习通自测题库导出助手 TUI 主应用。"""
 
     TITLE = "Chaoxing-QuizKit"
-    SUB_TITLE = "学习通题库导出工具箱 · TUI 配置版"
+    SUB_TITLE = f"学习通题库导出工具箱 v{__version__} · TUI 配置版"
 
     BINDINGS = [
         Binding("ctrl+t", "toggle_theme", "切换主题"),
@@ -480,6 +163,11 @@ class QuizKitApp(App):
     .toolbar Button {
         margin-right: 1;
     }
+    #courses-status {
+        color: $text-muted;
+        height: auto;
+        margin-bottom: 1;
+    }
     #courses-table, #history-table {
         height: 1fr;
         border: round $panel;
@@ -509,13 +197,13 @@ class QuizKitApp(App):
         align-vertical: middle;
     }
     .cfg-label {
-        width: 28;
+        width: 30;
     }
     .cfg-input {
         width: 44;
     }
     #quick-formats, #full-formats {
-        height: 7;
+        height: 9;
         width: 44;
         border: round $panel;
     }
@@ -540,17 +228,20 @@ class QuizKitApp(App):
         skip_login: bool = False,
     ):
         super().__init__()
-        logger.remove()
         self.config_path = config_path
         self.cfg: AppConfig = load_config(config_path)
         self.client: Optional[ChaoxingClient] = initial_client
         self.courses: List[dict] = initial_courses or []
         self.skip_login = skip_login
         self._course_map: Dict[str, dict] = {}
+        self._selected_course_keys: Set[str] = set()
         self._history_records: List[dict] = []
         self._stop_event: Optional[threading.Event] = None
+        self._scan_stop_event: Optional[threading.Event] = None
         self._task_running = False
         self._courses_busy = False
+        self._relogin_open = False
+        self._last_scan_summary = ""
         self._last_output_dir = os.path.abspath(self.cfg.save_path)
         self.theme = "textual-light" if self.cfg.theme == "light" else "textual-dark"
 
@@ -561,10 +252,18 @@ class QuizKitApp(App):
                 with Horizontal(classes="toolbar"):
                     yield Input(placeholder="搜索课程名称或ID...", id="course-search")
                     yield Checkbox("仅看有题课程", value=False, id="only-nonempty-check")
+                    yield Checkbox("按题量降序", value=False, id="sort-by-count-check")
                 with Horizontal(classes="toolbar"):
                     yield Button("扫描自测题量", id="btn-scan-counts")
+                    yield Button("停止扫描", variant="warning", id="btn-stop-scan", disabled=True)
                     yield Button("预览并导出", variant="primary", id="btn-open-preview")
                     yield Button("刷新课程", id="btn-refresh-courses")
+                with Horizontal(classes="toolbar"):
+                    yield Button("勾选/取消", id="btn-toggle-select", compact=True)
+                    yield Button("全选当前", id="btn-select-all-courses", compact=True)
+                    yield Button("清空已选", id="btn-clear-selected-courses", compact=True)
+                    yield Button("批量导出已选", variant="success", id="btn-batch-export", compact=True)
+                yield Static("提示：在表格中按空格键或点击「勾选/取消」可多选课程批量导出。", id="courses-status")
                 yield DataTable(id="courses-table", cursor_type="row")
 
             with TabPane("导出任务", id="tab-tasks"):
@@ -581,7 +280,10 @@ class QuizKitApp(App):
             with TabPane("导出历史", id="tab-history"):
                 with Horizontal(classes="toolbar"):
                     yield Button("打开选中文件/目录", variant="primary", id="btn-hist-open-file")
+                    yield Button("从 JSON 离线转换", id="btn-hist-convert-json")
                     yield Button("打开输出目录", id="btn-hist-open-dir")
+                    yield Button("删除选中记录", variant="warning", id="btn-hist-delete")
+                    yield Button("清空历史", variant="error", id="btn-hist-clear")
                     yield Button("刷新历史", id="btn-hist-refresh")
                 yield DataTable(id="history-table", cursor_type="row")
 
@@ -597,6 +299,7 @@ class QuizKitApp(App):
                                     id="quick-formats",
                                 )
                             yield Checkbox("同时生成无答案刷题版", value=self.cfg.export_no_answer_edition, id="quick-no-answer")
+                            yield Checkbox("无答案版文末附参考答案速查表", value=self.cfg.no_answer_append_answer_key, id="quick-append-key")
                             yield Checkbox("按分组拆分为多个文件 (bulk_files)", value=self.cfg.bulk_files, id="quick-bulk")
                             yield Checkbox("下载题目图片到本地 images/ 目录", value=self.cfg.download_images, id="quick-download-img")
                             yield Checkbox("导出完成后自动打开文件/目录", value=self.cfg.auto_open_output, id="quick-auto-open")
@@ -621,6 +324,7 @@ class QuizKitApp(App):
                                     id="full-formats",
                                 )
                             yield Checkbox("生成无答案刷题版", value=self.cfg.export_no_answer_edition, id="full-no-answer")
+                            yield Checkbox("无答案版文末附参考答案速查表", value=self.cfg.no_answer_append_answer_key, id="full-append-key")
                             yield Checkbox("按分组拆分文件 (bulk_files)", value=self.cfg.bulk_files, id="full-bulk")
                             with Horizontal(classes="cfg-row"):
                                 yield Label("分文件依据 (bulk_split_by)", classes="cfg-label")
@@ -648,7 +352,13 @@ class QuizKitApp(App):
                             with Horizontal(classes="cfg-row"):
                                 yield Label("默认范围模式", classes="cfg-label")
                                 yield Select(
-                                    [("全部题目 (all)", "all"), ("按章节 (chapters)", "chapters"), ("按题型 (types)", "types"), ("按难度 (easy)", "easy")],
+                                    [
+                                        ("全部题目 (all)", "all"),
+                                        ("按章节 (chapters)", "chapters"),
+                                        ("按小节/文件夹 (dirs)", "dirs"),
+                                        ("按题型 (types)", "types"),
+                                        ("按难度 (easy)", "easy"),
+                                    ],
                                     value=self.cfg.default_range_mode,
                                     id="full-range-mode",
                                 )
@@ -667,6 +377,13 @@ class QuizKitApp(App):
                             with Horizontal(classes="cfg-row"):
                                 yield Label("失败最大重试次数", classes="cfg-label")
                                 yield Input(value=str(self.cfg.max_retries), id="full-retries", classes="cfg-input")
+                            with Horizontal(classes="cfg-row"):
+                                yield Label("题量并发扫描线程数 (1-16)", classes="cfg-label")
+                                yield Input(value=str(self.cfg.scan_concurrency), id="full-scan-conc", classes="cfg-input")
+                            with Horizontal(classes="cfg-row"):
+                                yield Label("图片并发下载线程数 (1-16)", classes="cfg-label")
+                                yield Input(value=str(self.cfg.image_download_concurrency), id="full-img-conc", classes="cfg-input")
+                            yield Checkbox("单批失败时跳过并保留其余进度", value=self.cfg.continue_on_batch_error, id="full-continue-err")
                             yield Checkbox("导出后自动清理临时自测卷", value=self.cfg.auto_clean_temp_tests, id="full-auto-clean")
                             with Horizontal(classes="cfg-row"):
                                 yield Label("代理地址 (如 http://127.0.0.1:7890)", classes="cfg-label")
@@ -698,7 +415,7 @@ class QuizKitApp(App):
 
     def on_mount(self) -> None:
         courses_table = self.query_one("#courses-table", DataTable)
-        courses_table.add_columns("课程名称", "课程 ID", "班级 ID", "自测题量")
+        courses_table.add_columns("选择", "课程名称", "课程 ID", "班级 ID", "自测题量")
 
         hist_table = self.query_one("#history-table", DataTable)
         hist_table.add_columns("导出时间", "课程名称", "导出范围", "题数", "格式", "主输出路径")
@@ -716,8 +433,28 @@ class QuizKitApp(App):
             self.exit()
             return
         self.client, self.courses = result
+        self._selected_course_keys.clear()
         self._refresh_courses_table()
         self.notify(f"登录成功，共加载 {len(self.courses)} 门课程")
+
+    def _handle_session_expired(self, reason: str = "") -> None:
+        if self._relogin_open:
+            return
+        self._relogin_open = True
+        msg = reason or "登录会话已失效，请重新登录"
+        self.notify(msg, severity="warning")
+
+        def _after_relogin(result: Optional[tuple]) -> None:
+            self._relogin_open = False
+            if result is None:
+                return
+            self.client, new_courses = result
+            if new_courses:
+                self.courses = new_courses
+                self._refresh_courses_table()
+            self.notify("重新登录成功，已恢复会话")
+
+        self.push_screen(LoginModal(self.cfg, relogin=True), _after_relogin)
 
     def action_toggle_theme(self) -> None:
         new_theme = "light" if self.cfg.theme == "dark" else "dark"
@@ -727,37 +464,78 @@ class QuizKitApp(App):
         self._sync_ui_from_config()
         self.notify(f"已切换为{'亮色' if new_theme == 'light' else '暗色'}主题")
 
-    def _set_courses_busy(self, busy: bool) -> None:
+    def _set_courses_busy(self, busy: bool, scanning: bool = False) -> None:
         self._courses_busy = busy
         self.query_one("#btn-scan-counts", Button).disabled = busy
         self.query_one("#btn-refresh-courses", Button).disabled = busy
+        self.query_one("#btn-stop-scan", Button).disabled = not scanning
 
     def action_refresh_all(self) -> None:
         self._refresh_history_table()
         if self.client and not self._courses_busy and not self._task_running:
-            self._set_courses_busy(True)
+            self._set_courses_busy(True, scanning=False)
             self._reload_courses_worker()
 
-    # -------------------- 课程列表逻辑 --------------------
+    # -------------------- 课程列表与多选逻辑 --------------------
+
+    @staticmethod
+    def _course_key(item: dict) -> str:
+        return f"{item['course_id']}|{item['class_id']}"
+
+    def _update_courses_status(self, extra: str = "") -> None:
+        sel_cnt = len(self._selected_course_keys)
+        parts = [f"已显示 {len(self._course_map)}/{len(self.courses)} 门", f"已勾选 {sel_cnt} 门"]
+        if extra:
+            parts.append(extra)
+        elif self._last_scan_summary:
+            parts.append(self._last_scan_summary)
+        self.query_one("#courses-status", Static).update(" | ".join(parts))
 
     def _refresh_courses_table(self) -> None:
         keyword = self.query_one("#course-search", Input).value.strip().lower()
         only_nonempty = self.query_one("#only-nonempty-check", Checkbox).value
+        sort_by_count = self.query_one("#sort-by-count-check", Checkbox).value
 
         table = self.query_one("#courses-table", DataTable)
-        table.clear()
-        self._course_map = {}
+        prev_key: Optional[str] = None
+        if table.row_count > 0 and table.cursor_row is not None:
+            try:
+                rk, _ = table.coordinate_to_cell_key((table.cursor_row, 0))
+                prev_key = str(rk.value)
+            except Exception:
+                prev_key = None
 
+        filtered: List[dict] = []
         for item in self.courses:
             if keyword and keyword not in item["name"].lower() and keyword not in item["course_id"]:
                 continue
             qcnt = item.get("qbank_count")
             if only_nonempty and (qcnt is None or qcnt <= 0):
                 continue
+            filtered.append(item)
 
-            key = f"{item['course_id']}|{item['class_id']}"
+        if sort_by_count:
+            def _sort_key(c: dict):
+                q = c.get("qbank_count")
+                if isinstance(q, int):
+                    return (0 if q > 0 else 1, -q, c.get("name", ""))
+                if c.get("qbank_label") == "扫描失败":
+                    return (2, 0, c.get("name", ""))
+                return (3, 0, c.get("name", ""))
+
+            filtered.sort(key=_sort_key)
+
+        table.clear()
+        self._course_map = {}
+        new_cursor_row: Optional[int] = None
+
+        for row_idx, item in enumerate(filtered):
+            key = self._course_key(item)
+            checked = "☑" if key in self._selected_course_keys else "☐"
+            qcnt = item.get("qbank_count")
             cnt_text = item.get("qbank_label") or ("待扫描" if qcnt is None else str(qcnt))
             table.add_row(
+                checked,
                 item["name"],
                 item["course_id"],
                 item["class_id"] or "-",
@@ -765,6 +543,47 @@ class QuizKitApp(App):
                 key=key,
             )
             self._course_map[key] = item
+            if prev_key and key == prev_key:
+                new_cursor_row = row_idx
+
+        if new_cursor_row is not None:
+            try:
+                table.move_cursor(row=new_cursor_row)
+            except Exception:
+                pass
+        self._update_courses_status()
+
+    def on_key(self, event: events.Key) -> None:
+        if event.key == "space":
+            focused = self.focused
+            if isinstance(focused, DataTable) and focused.id == "courses-table":
+                self._toggle_current_course_selection()
+                event.stop()
+
+    def _toggle_current_course_selection(self) -> None:
+        course = self._get_selected_course()
+        if not course:
+            return
+        key = self._course_key(course)
+        if key in self._selected_course_keys:
+            self._selected_course_keys.remove(key)
+        else:
+            self._selected_course_keys.add(key)
+        self._refresh_courses_table()
+
+    @on(Button.Pressed, "#btn-toggle-select")
+    def _on_toggle_select_btn(self) -> None:
+        self._toggle_current_course_selection()
+
+    @on(Button.Pressed, "#btn-select-all-courses")
+    def _on_select_all_btn(self) -> None:
+        self._selected_course_keys.update(self._course_map.keys())
+        self._refresh_courses_table()
+
+    @on(Button.Pressed, "#btn-clear-selected-courses")
+    def _on_clear_selected_btn(self) -> None:
+        self._selected_course_keys.clear()
+        self._refresh_courses_table()
 
     @on(Input.Changed, "#course-search")
     def _on_search_changed(self) -> None:
@@ -774,6 +593,10 @@ class QuizKitApp(App):
     def _on_only_nonempty_changed(self) -> None:
         self._refresh_courses_table()
 
+    @on(Checkbox.Changed, "#sort-by-count-check")
+    def _on_sort_changed(self) -> None:
+        self._refresh_courses_table()
+
     @on(Button.Pressed, "#btn-refresh-courses")
     def _on_refresh_courses_btn(self) -> None:
         if not self.client:
@@ -781,22 +604,29 @@ class QuizKitApp(App):
         if self._courses_busy or self._task_running:
             self.notify("当前有扫描或导出任务正在运行，请稍候", severity="warning")
             return
-        self._set_courses_busy(True)
+        self._set_courses_busy(True, scanning=False)
         self._reload_courses_worker()
 
     @work(thread=True)
     def _reload_courses_worker(self) -> None:
         try:
             courses = self.client.get_all_courses()
+
             def _done():
                 self.courses = courses
+                valid_keys = {self._course_key(c) for c in courses}
+                self._selected_course_keys &= valid_keys
+                self._last_scan_summary = ""
                 self._refresh_courses_table()
                 self.notify(f"已刷新课程列表，共 {len(courses)} 门")
+
             self.call_from_thread(_done)
+        except SessionExpiredError as exc:
+            self.call_from_thread(self._handle_session_expired, str(exc))
         except Exception as exc:
             self.call_from_thread(self.notify, f"刷新课程失败: {exc}", severity="error")
         finally:
-            self.call_from_thread(self._set_courses_busy, False)
+            self.call_from_thread(self._set_courses_busy, False, False)
 
     @on(Button.Pressed, "#btn-scan-counts")
     def _on_scan_counts_btn(self) -> None:
@@ -805,32 +635,58 @@ class QuizKitApp(App):
         if self._courses_busy or self._task_running:
             self.notify("当前有扫描或导出任务正在运行，请稍候", severity="warning")
             return
-        self._set_courses_busy(True)
-        self.notify("开始后台扫描各课程的自测题量...")
+        self._scan_stop_event = threading.Event()
+        self._set_courses_busy(True, scanning=True)
+        self._update_courses_status(f"正在并发扫描（线程数 {self.cfg.scan_concurrency}）...")
+        self.notify(f"开始并发扫描自测题量（{self.cfg.scan_concurrency} 并发）...")
         self._scan_counts_worker()
+
+    @on(Button.Pressed, "#btn-stop-scan")
+    def _on_stop_scan_btn(self) -> None:
+        if self._scan_stop_event:
+            self._scan_stop_event.set()
+            self.query_one("#btn-stop-scan", Button).disabled = True
+            self._update_courses_status("正在停止扫描...")
 
     @work(thread=True)
     def _scan_counts_worker(self) -> None:
         try:
-            total = len(self.courses)
-            for idx, item in enumerate(self.courses, 1):
-                try:
-                    cnt, label = self.client.scan_course_metric(item)
-                    item["qbank_count"] = cnt
-                    item["qbank_label"] = label
-                except Exception:
-                    item["qbank_count"] = 0
-                    item["qbank_label"] = "0 题"
-                if idx % 5 == 0 or idx == total:
-                    self.call_from_thread(self._refresh_courses_table)
+            def _on_progress(done: int, total: int, msg: str) -> None:
+                if done % 3 == 0 or done == total:
+                    def _u(m: str = msg):
+                        self._refresh_courses_table()
+                        self._update_courses_status(m)
+
+                    self.call_from_thread(_u)
+
+            stats = self.client.scan_courses_metrics(
+                self.courses,
+                max_workers=self.cfg.scan_concurrency,
+                progress_cb=_on_progress,
+                stop_event=self._scan_stop_event,
+            )
 
             def _finish():
-                has_q = sum(1 for c in self.courses if (c.get("qbank_count") or 0) > 0)
-                self.notify(f"扫描完成：{has_q}/{total} 门课程开通了自测题库")
+                if stats["cancelled"]:
+                    self._last_scan_summary = (
+                        f"扫描已取消（已完成 {stats['scanned']}/{stats['total']}，失败 {stats['failed']}）"
+                    )
+                    self.notify(self._last_scan_summary, severity="warning")
+                else:
+                    fail_note = f"，失败 {stats['failed']} 门" if stats["failed"] else ""
+                    self._last_scan_summary = (
+                        f"扫描完成：{stats['has_qbank']}/{stats['total']} 门有题{fail_note}"
+                    )
+                    self.notify(self._last_scan_summary)
+                self._refresh_courses_table()
 
             self.call_from_thread(_finish)
+        except SessionExpiredError as exc:
+            self.call_from_thread(self._handle_session_expired, str(exc))
+        except Exception as exc:
+            self.call_from_thread(self.notify, f"扫描课程题量失败: {exc}", severity="error")
         finally:
-            self.call_from_thread(self._set_courses_busy, False)
+            self.call_from_thread(self._set_courses_busy, False, False)
 
     def _get_selected_course(self) -> Optional[dict]:
         table = self.query_one("#courses-table", DataTable)
@@ -861,13 +717,60 @@ class QuizKitApp(App):
             return
         self.push_screen(ExportScopeModal(self.client, course, self.cfg), lambda res: self._on_scope_confirmed(course, res))
 
+    def _save_modal_defaults(self, run_cfg: AppConfig) -> None:
+        merged = replace(
+            self.cfg,
+            export_formats=list(run_cfg.export_formats),
+            export_no_answer_edition=run_cfg.export_no_answer_edition,
+            no_answer_append_answer_key=run_cfg.no_answer_append_answer_key,
+            download_images=run_cfg.download_images,
+            bulk_files=run_cfg.bulk_files,
+        )
+        self._apply_new_config(merged, "已同步保存为默认导出配置")
+
     def _on_scope_confirmed(self, course: dict, res: Optional[dict]) -> None:
         if not res:
             return
+        if res.get("session_expired"):
+            self._handle_session_expired(res.get("error", ""))
+            return
+        if res.get("save_as_default"):
+            self._save_modal_defaults(res["run_cfg"])
         self.query_one("#main-tabs", TabbedContent).active = "tab-tasks"
         self._start_export_task(course, res["scope"], res["scope_summary"], res["run_cfg"], res.get("preview_data"))
 
-    # -------------------- 导出任务执行逻辑 --------------------
+    @on(Button.Pressed, "#btn-batch-export")
+    def _on_batch_export_btn(self) -> None:
+        if self._task_running:
+            self.notify("当前有导出任务正在执行，请等待完成或先停止任务", severity="warning")
+            return
+        if not self.client:
+            return
+        picked = [c for c in self.courses if self._course_key(c) in self._selected_course_keys]
+        if not picked:
+            self.notify("请先勾选至少一门课程（按空格键或点「勾选/取消」）", severity="warning")
+            return
+        self.push_screen(BatchExportModal(picked, self.cfg), lambda res: self._on_batch_confirmed(picked, res))
+
+    def _on_batch_confirmed(self, courses: List[dict], res: Optional[dict]) -> None:
+        if not res:
+            return
+        if res.get("save_as_default"):
+            self._save_modal_defaults(res["run_cfg"])
+        self.query_one("#main-tabs", TabbedContent).active = "tab-tasks"
+        self._start_batch_export_task(courses, res["run_cfg"])
+
+    # -------------------- 单课与批量导出任务执行逻辑 --------------------
+
+    def _prepare_task_view(self, title_text: str, status_text: str) -> None:
+        self._task_running = True
+        self._stop_event = threading.Event()
+        self.query_one("#btn-stop-task", Button).disabled = False
+        self.query_one("#task-course-label", Static).update(title_text)
+        self.query_one("#task-status-label", Static).update(status_text)
+        self.query_one("#task-output-label", Static).update("")
+        self.query_one("#task-progress", ProgressBar).update(total=100, progress=0)
+        self.query_one("#task-log", RichLog).clear()
 
     def _start_export_task(
         self,
@@ -877,18 +780,18 @@ class QuizKitApp(App):
         run_cfg: AppConfig,
         preview_data: Optional[dict],
     ) -> None:
-        self._task_running = True
-        self._stop_event = threading.Event()
-        self.query_one("#btn-stop-task", Button).disabled = False
-        self.query_one("#task-course-label", Static).update(
-            f"当前任务：{course['name']} (ID: {course['course_id']}) | 范围：{scope_summary}"
+        self._prepare_task_view(
+            f"当前任务：{course['name']} (ID: {course['course_id']}) | 范围：{scope_summary}",
+            "进度状态：正在准备导出...",
         )
-        self.query_one("#task-status-label", Static).update("进度状态：正在准备导出...")
-        self.query_one("#task-output-label", Static).update("")
-        self.query_one("#task-progress", ProgressBar).update(total=100, progress=0)
-        log_widget = self.query_one("#task-log", RichLog)
-        log_widget.clear()
         self._run_export_worker(course, scope, scope_summary, run_cfg, preview_data)
+
+    def _start_batch_export_task(self, courses: List[dict], run_cfg: AppConfig) -> None:
+        self._prepare_task_view(
+            f"批量任务：共 {len(courses)} 门课程（顺序队列导出全部题库）",
+            "进度状态：正在启动批量队列...",
+        )
+        self._run_batch_export_worker(courses, run_cfg)
 
     @on(Button.Pressed, "#btn-stop-task")
     def _on_stop_task(self) -> None:
@@ -922,6 +825,7 @@ class QuizKitApp(App):
             def _u():
                 self.query_one("#task-progress", ProgressBar).update(total=max(total, 1), progress=done)
                 self.query_one("#task-status-label", Static).update(f"进度状态：{msg}")
+
             self.call_from_thread(_u)
 
         try:
@@ -935,6 +839,7 @@ class QuizKitApp(App):
                 include_unclassified_extra=run_cfg.include_unclassified_extra,
                 deduplicate=run_cfg.deduplicate_questions,
                 auto_clean=run_cfg.auto_clean_temp_tests,
+                continue_on_batch_error=run_cfg.continue_on_batch_error,
                 progress_cb=_prog,
                 log_cb=_log,
                 stop_event=self._stop_event,
@@ -944,6 +849,7 @@ class QuizKitApp(App):
                 def _empty():
                     self.query_one("#task-status-label", Static).update("进度状态：未抓取到有效题目，已结束")
                     self.notify("未抓取到题目，未生成文件", severity="warning")
+
                 self.call_from_thread(_empty)
                 return
 
@@ -956,18 +862,39 @@ class QuizKitApp(App):
                 session=self.client.client,
                 scope_summary=scope_summary,
                 log_cb=_log,
+                progress_cb=_prog,
                 stop_event=self._stop_event,
             )
             self._last_output_dir = summary["output_dir"]
 
+            stats = getattr(self.client, "last_export_stats", None) or {}
+            expected_cnt = stats.get("expected_count")
+            actual_cnt = stats.get("actual_count")
+            failed_batches = stats.get("failed_batches") or []
+            has_gap = (
+                isinstance(expected_cnt, int)
+                and isinstance(actual_cnt, int)
+                and actual_cnt < expected_cnt
+            )
+            fail_note = f"，跳过 {len(failed_batches)} 个失败批次" if failed_batches else ""
+
             def _done():
                 self.query_one("#task-progress", ProgressBar).update(total=100, progress=100)
-                self.query_one("#task-status-label", Static).update(
-                    f"进度状态：导出成功！共 {summary['count']} 题，生成 {len(summary['files'])} 个文件"
-                )
+                if has_gap or failed_batches:
+                    status_text = (
+                        f"进度状态：导出完成：实际 {actual_cnt} / 目标 {expected_cnt} 题"
+                        f"{fail_note}（生成 {len(summary['files'])} 个文件，详情见日志）"
+                    )
+                    notify_text = f"导出完成：实际 {actual_cnt} / 目标 {expected_cnt} 题{fail_note}"
+                    notify_severity = "warning"
+                else:
+                    status_text = f"进度状态：导出成功！共 {summary['count']} 题，生成 {len(summary['files'])} 个文件"
+                    notify_text = f"导出成功！共 {summary['count']} 题"
+                    notify_severity = "information"
+                self.query_one("#task-status-label", Static).update(status_text)
                 self.query_one("#task-output-label", Static).update(f"主输出路径：{summary['primary_path']}")
                 self._refresh_history_table()
-                self.notify(f"导出成功！共 {summary['count']} 题")
+                self.notify(notify_text, severity=notify_severity)
                 if run_cfg.auto_open_output:
                     try:
                         _open_local_path(summary["primary_path"])
@@ -980,6 +907,13 @@ class QuizKitApp(App):
             _log("[yellow]任务已被用户安全中止，临时自测卷已清理。[/yellow]")
             self.call_from_thread(
                 lambda: self.query_one("#task-status-label", Static).update("进度状态：已中止（临时自测卷已清理）")
+            )
+        except SessionExpiredError as exc:
+            err_msg = str(exc)
+            _log(f"[yellow]{err_msg}[/yellow]")
+            self.call_from_thread(self._handle_session_expired, err_msg)
+            self.call_from_thread(
+                lambda: self.query_one("#task-status-label", Static).update(f"进度状态：{err_msg}")
             )
         except Exception as exc:
             err_msg = str(exc)
@@ -994,6 +928,167 @@ class QuizKitApp(App):
             def _cleanup():
                 self._task_running = False
                 self.query_one("#btn-stop-task", Button).disabled = True
+
+            self.call_from_thread(_cleanup)
+
+    @work(thread=True)
+    def _run_batch_export_worker(self, courses: List[dict], run_cfg: AppConfig) -> None:
+        total_courses = len(courses)
+        ok_count = 0
+        skip_count = 0
+        fail_count = 0
+        total_questions = 0
+
+        def _log(msg: str) -> None:
+            self.call_from_thread(self.query_one("#task-log", RichLog).write, msg)
+
+        try:
+            for idx, course in enumerate(courses, 1):
+                if self._stop_event and self._stop_event.is_set():
+                    raise ExportCancelledError("用户已停止批量导出任务")
+
+                self.call_from_thread(
+                    self.query_one("#task-course-label", Static).update,
+                    f"批量任务 ({idx}/{total_courses})：{course['name']} (ID: {course['course_id']})",
+                )
+                _log(f"\n[bold]===== ({idx}/{total_courses}) 开始导出：{course['name']} =====[/bold]")
+
+                def _prog(done: int, total: int, msg: str, cur_idx: int = idx) -> None:
+                    def _u():
+                        self.query_one("#task-progress", ProgressBar).update(total=max(total, 1), progress=done)
+                        self.query_one("#task-status-label", Static).update(
+                            f"进度状态：[{cur_idx}/{total_courses}] {msg}"
+                        )
+
+                    self.call_from_thread(_u)
+
+                try:
+                    questions = self.client.export_course_selftest(
+                        course,
+                        scope={"mode": "all"},
+                        max_batch_size=run_cfg.max_batch_size,
+                        poll_interval=run_cfg.poll_interval_sec,
+                        max_retries=run_cfg.max_retries,
+                        include_unclassified_extra=run_cfg.include_unclassified_extra,
+                        deduplicate=run_cfg.deduplicate_questions,
+                        auto_clean=run_cfg.auto_clean_temp_tests,
+                        continue_on_batch_error=run_cfg.continue_on_batch_error,
+                        progress_cb=_prog,
+                        log_cb=_log,
+                        stop_event=self._stop_event,
+                    )
+                    if not questions:
+                        skip_count += 1
+                        _log(f"[yellow]课程 [{course['name']}] 未抓到题目（可能未开通自测），已跳过。[/yellow]")
+                        continue
+                    summary = export_questions(
+                        course_id=course["course_id"],
+                        course_name=course["name"],
+                        questions=questions,
+                        cfg=run_cfg,
+                        session=self.client.client,
+                        scope_summary="全部题目（批量队列）",
+                        log_cb=_log,
+                        progress_cb=_prog,
+                        stop_event=self._stop_event,
+                    )
+                    ok_count += 1
+                    total_questions += summary["count"]
+                    self._last_output_dir = summary["output_dir"]
+                    self.call_from_thread(self._refresh_history_table)
+                except (ExportCancelledError, SessionExpiredError):
+                    raise
+                except Exception as exc:
+                    fail_count += 1
+                    _log(f"[red]课程 [{course['name']}] 导出失败（继续下一门）: {exc}[/red]")
+
+            def _batch_done():
+                self.query_one("#task-progress", ProgressBar).update(total=100, progress=100)
+                summary_msg = (
+                    f"批量队列完成：成功 {ok_count} 门，跳过 {skip_count} 门，"
+                    f"失败 {fail_count} 门，累计 {total_questions} 题"
+                )
+                self.query_one("#task-status-label", Static).update(f"进度状态：{summary_msg}")
+                self.query_one("#task-output-label", Static).update(f"最近输出目录：{self._last_output_dir}")
+                self._refresh_history_table()
+                self.notify(summary_msg, severity="warning" if fail_count else "information")
+
+            self.call_from_thread(_batch_done)
+
+        except ExportCancelledError:
+            _log("[yellow]批量任务已被用户安全中止，临时自测卷已清理。[/yellow]")
+            self.call_from_thread(
+                lambda: self.query_one("#task-status-label", Static).update(
+                    f"进度状态：批量任务已中止（已完成 {ok_count} 门）"
+                )
+            )
+        except SessionExpiredError as exc:
+            err_msg = str(exc)
+            _log(f"[yellow]{err_msg}[/yellow]")
+            self.call_from_thread(self._handle_session_expired, err_msg)
+            self.call_from_thread(
+                lambda: self.query_one("#task-status-label", Static).update(f"进度状态：{err_msg}")
+            )
+        finally:
+            def _cleanup():
+                self._task_running = False
+                self.query_one("#btn-stop-task", Button).disabled = True
+
+            self.call_from_thread(_cleanup)
+
+    @work(thread=True)
+    def _run_json_convert_worker(
+        self,
+        json_path: str,
+        course_name: Optional[str],
+        course_id: str,
+        run_cfg: AppConfig,
+    ) -> None:
+        def _log(msg: str) -> None:
+            self.call_from_thread(self.query_one("#task-log", RichLog).write, msg)
+
+        def _prog(done: int, total: int, msg: str) -> None:
+            def _u():
+                self.query_one("#task-progress", ProgressBar).update(total=max(total, 1), progress=done)
+                self.query_one("#task-status-label", Static).update(f"进度状态：{msg}")
+
+            self.call_from_thread(_u)
+
+        try:
+            summary = convert_json_file(
+                json_path=json_path,
+                cfg=run_cfg,
+                course_name=course_name,
+                course_id=course_id,
+                log_cb=_log,
+                progress_cb=_prog,
+            )
+            self._last_output_dir = summary["output_dir"]
+
+            def _done():
+                self.query_one("#task-progress", ProgressBar).update(total=100, progress=100)
+                self.query_one("#task-status-label", Static).update(
+                    f"进度状态：离线转换成功！共 {summary['count']} 题，生成 {len(summary['files'])} 个文件"
+                )
+                self.query_one("#task-output-label", Static).update(f"主输出路径：{summary['primary_path']}")
+                self._refresh_history_table()
+                self.notify(f"离线转换成功！共 {summary['count']} 题")
+
+            self.call_from_thread(_done)
+        except Exception as exc:
+            err_msg = str(exc)
+            _log(f"[red]离线转换失败: {err_msg}[/red]")
+
+            def _on_err(msg: str = err_msg) -> None:
+                self.query_one("#task-status-label", Static).update(f"进度状态：离线转换失败 - {msg}")
+                self.notify(f"离线转换失败: {msg}", severity="error")
+
+            self.call_from_thread(_on_err)
+        finally:
+            def _cleanup():
+                self._task_running = False
+                self.query_one("#btn-stop-task", Button).disabled = True
+
             self.call_from_thread(_cleanup)
 
     # -------------------- 导出历史逻辑 --------------------
@@ -1014,6 +1109,13 @@ class QuizKitApp(App):
                 key=str(idx),
             )
 
+    def _get_selected_history_index(self) -> Optional[int]:
+        table = self.query_one("#history-table", DataTable)
+        if table.row_count == 0 or table.cursor_row is None:
+            return None
+        row_key, _ = table.coordinate_to_cell_key((table.cursor_row, 0))
+        return int(row_key.value)
+
     @on(Button.Pressed, "#btn-hist-refresh")
     def _on_hist_refresh(self) -> None:
         self._refresh_history_table()
@@ -1029,17 +1131,77 @@ class QuizKitApp(App):
 
     @on(Button.Pressed, "#btn-hist-open-file")
     def _on_hist_open_file(self) -> None:
-        table = self.query_one("#history-table", DataTable)
-        if table.row_count == 0 or table.cursor_row is None:
+        idx = self._get_selected_history_index()
+        if idx is None:
             self.notify("请先选择一条历史记录", severity="warning")
             return
-        row_key, _ = table.coordinate_to_cell_key((table.cursor_row, 0))
-        idx = int(row_key.value)
         path = self._history_records[idx].get("primary_path", "")
         try:
             _open_local_path(path)
         except Exception as exc:
             self.notify(f"打开文件失败: {exc}", severity="error")
+
+    @on(Button.Pressed, "#btn-hist-delete")
+    def _on_hist_delete(self) -> None:
+        idx = self._get_selected_history_index()
+        if idx is None:
+            self.notify("请先选择一条要删除的历史记录", severity="warning")
+            return
+        if delete_history_entry(self.cfg.save_path, idx):
+            self._refresh_history_table()
+            self.notify("已删除选中历史记录（磁盘导出文件已保留）")
+
+    @on(Button.Pressed, "#btn-hist-clear")
+    def _on_hist_clear(self) -> None:
+        clear_history(self.cfg.save_path)
+        self._refresh_history_table()
+        self.notify("已清空历史记录（磁盘导出文件已保留）")
+
+    @on(Button.Pressed, "#btn-hist-convert-json")
+    def _on_hist_convert_json(self) -> None:
+        if self._task_running:
+            self.notify("当前有导出任务正在执行，请稍候", severity="warning")
+            return
+        initial_json = ""
+        initial_name = ""
+        initial_id = "local"
+        idx = self._get_selected_history_index()
+        if idx is not None and 0 <= idx < len(self._history_records):
+            rec = self._history_records[idx]
+            initial_name = rec.get("course_name", "")
+            initial_id = str(rec.get("course_id") or "local")
+            for f in rec.get("files") or []:
+                if str(f).lower().endswith(".json") and os.path.isfile(f):
+                    initial_json = f
+                    break
+            if not initial_json:
+                out_dir = rec.get("output_dir") or ""
+                if out_dir and os.path.isdir(out_dir):
+                    for fn in os.listdir(out_dir):
+                        cand = os.path.join(out_dir, fn)
+                        if fn.lower().endswith(".json") and os.path.isfile(cand):
+                            initial_json = cand
+                            break
+        self.push_screen(
+            JsonConvertModal(self.cfg, initial_json, initial_name, initial_id),
+            self._on_json_convert_confirmed,
+        )
+
+    def _on_json_convert_confirmed(self, res: Optional[dict]) -> None:
+        if not res:
+            return
+        self.query_one("#main-tabs", TabbedContent).active = "tab-tasks"
+        self._prepare_task_view(
+            f"离线转换：{os.path.basename(res['json_path'])}",
+            "进度状态：正在离线转换...",
+        )
+        self.query_one("#btn-stop-task", Button).disabled = True
+        self._run_json_convert_worker(
+            res["json_path"],
+            res["course_name"],
+            res["course_id"],
+            res["run_cfg"],
+        )
 
     # -------------------- 配置中心同步与保存 --------------------
 
@@ -1049,6 +1211,7 @@ class QuizKitApp(App):
         q_fmts.clear_options()
         q_fmts.add_options([(lbl, val, val in self.cfg.export_formats) for lbl, val in FORMAT_LABELS])
         self.query_one("#quick-no-answer", Checkbox).value = self.cfg.export_no_answer_edition
+        self.query_one("#quick-append-key", Checkbox).value = self.cfg.no_answer_append_answer_key
         self.query_one("#quick-bulk", Checkbox).value = self.cfg.bulk_files
         self.query_one("#quick-download-img", Checkbox).value = self.cfg.download_images
         self.query_one("#quick-auto-open", Checkbox).value = self.cfg.auto_open_output
@@ -1060,6 +1223,7 @@ class QuizKitApp(App):
         f_fmts.clear_options()
         f_fmts.add_options([(lbl, val, val in self.cfg.export_formats) for lbl, val in FORMAT_LABELS])
         self.query_one("#full-no-answer", Checkbox).value = self.cfg.export_no_answer_edition
+        self.query_one("#full-append-key", Checkbox).value = self.cfg.no_answer_append_answer_key
         self.query_one("#full-bulk", Checkbox).value = self.cfg.bulk_files
         self.query_one("#full-split-by", Select).value = self.cfg.bulk_split_by
         self.query_one("#full-save-path", Input).value = self.cfg.save_path
@@ -1078,6 +1242,9 @@ class QuizKitApp(App):
         self.query_one("#full-timeout", Input).value = str(self.cfg.request_timeout)
         self.query_one("#full-poll", Input).value = str(self.cfg.poll_interval_sec)
         self.query_one("#full-retries", Input).value = str(self.cfg.max_retries)
+        self.query_one("#full-scan-conc", Input).value = str(self.cfg.scan_concurrency)
+        self.query_one("#full-img-conc", Input).value = str(self.cfg.image_download_concurrency)
+        self.query_one("#full-continue-err", Checkbox).value = self.cfg.continue_on_batch_error
         self.query_one("#full-auto-clean", Checkbox).value = self.cfg.auto_clean_temp_tests
         self.query_one("#full-proxy", Input).value = self.cfg.proxy
 
@@ -1106,6 +1273,7 @@ class QuizKitApp(App):
             self.cfg,
             export_formats=fmts,
             export_no_answer_edition=self.query_one("#quick-no-answer", Checkbox).value,
+            no_answer_append_answer_key=self.query_one("#quick-append-key", Checkbox).value,
             bulk_files=self.query_one("#quick-bulk", Checkbox).value,
             download_images=self.query_one("#quick-download-img", Checkbox).value,
             auto_open_output=self.query_one("#quick-auto-open", Checkbox).value,
@@ -1125,8 +1293,14 @@ class QuizKitApp(App):
             timeout = int(self.query_one("#full-timeout", Input).value.strip() or "20")
             poll = float(self.query_one("#full-poll", Input).value.strip() or "2.0")
             retries = int(self.query_one("#full-retries", Input).value.strip() or "2")
+            scan_conc = int(self.query_one("#full-scan-conc", Input).value.strip() or "5")
+            img_conc = int(self.query_one("#full-img-conc", Input).value.strip() or "6")
             if max_batch < 1 or max_batch > 500:
                 raise ValueError("单批最大组卷数必须在 1-500 之间")
+            if scan_conc < 1 or scan_conc > 16:
+                raise ValueError("题量并发扫描线程数必须在 1-16 之间")
+            if img_conc < 1 or img_conc > 16:
+                raise ValueError("图片并发下载线程数必须在 1-16 之间")
             if timeout < 1 or poll < 0.5 or retries < 1 or img_max_w < 0:
                 raise ValueError("数值参数超出合法范围")
         except ValueError as exc:
@@ -1137,6 +1311,7 @@ class QuizKitApp(App):
             theme=str(self.query_one("#full-theme", Select).value),
             export_formats=fmts,
             export_no_answer_edition=self.query_one("#full-no-answer", Checkbox).value,
+            no_answer_append_answer_key=self.query_one("#full-append-key", Checkbox).value,
             bulk_files=self.query_one("#full-bulk", Checkbox).value,
             bulk_split_by=str(self.query_one("#full-split-by", Select).value),
             save_path=self.query_one("#full-save-path", Input).value.strip() or "out",
@@ -1155,6 +1330,9 @@ class QuizKitApp(App):
             request_timeout=timeout,
             poll_interval_sec=poll,
             max_retries=retries,
+            scan_concurrency=scan_conc,
+            image_download_concurrency=img_conc,
+            continue_on_batch_error=self.query_one("#full-continue-err", Checkbox).value,
             auto_clean_temp_tests=self.query_one("#full-auto-clean", Checkbox).value,
             proxy=self.query_one("#full-proxy", Input).value.strip(),
         )
@@ -1191,6 +1369,6 @@ class QuizKitApp(App):
 
 
 def run_tui(config_path: str = "config.yml") -> None:
-    logger.remove()
+    setup_file_logging()
     app = QuizKitApp(config_path=config_path)
     app.run()

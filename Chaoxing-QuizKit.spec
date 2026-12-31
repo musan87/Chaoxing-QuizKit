@@ -9,8 +9,10 @@ datas += collect_data_files('reportlab')
 
 hiddenimports = [
     'tui_app',
+    'tui_modals',
     'config',
     'exporter',
+    'exporters_extra',
     'chaoxing_client',
     'lxml._elementpath',
     'lxml.etree',

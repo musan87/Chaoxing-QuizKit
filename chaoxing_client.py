@@ -5,6 +5,7 @@ import re
 import threading
 import time
 from collections import OrderedDict
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from functools import wraps
 from typing import Callable, Dict, List, Optional
 from urllib.parse import parse_qs, urljoin, urlparse
@@ -15,6 +16,7 @@ from Crypto.Util.Padding import pad
 from loguru import logger
 from lxml.etree import HTML
 from requests import Session
+from requests.adapters import HTTPAdapter
 
 LogCallback = Optional[Callable[[str], None]]
 ProgressCallback = Optional[Callable[[int, int, str], None]]
@@ -72,19 +74,73 @@ def normalize_image_url(src: str, base_url: str = DEFAULT_IMAGE_BASE_URL) -> str
     return s
 
 
+_DIFFICULTY_PATTERNS = (
+    (('简单', '容易', '较易', '易'), '易'),
+    (('中等', '一般', '适中', '中'), '中'),
+    (('困难', '较难', '难'), '难'),
+)
+
+_QUESTION_TYPE_ALIASES = {
+    '单选': '单选题',
+    '多选': '多选题',
+    '判断': '判断题',
+    '填空': '填空题',
+    '简答': '简答题',
+    '论述': '论述题',
+    '计算': '计算题',
+}
+
+
+def normalize_difficulty_label(text: str) -> str:
+    """将各类难度文案归一化为 '易' / '中' / '难'；无法识别则返回空字符串。"""
+    s = (text or '').strip()
+    if not s:
+        return ''
+    m_bracket = re.search(
+        r'[（(]\s*(简单|容易|较易|易|中等|一般|适中|中|困难|较难|难)\s*[）)]',
+        s,
+    )
+    if m_bracket:
+        token = m_bracket.group(1)
+        for aliases, canonical in _DIFFICULTY_PATTERNS:
+            if token in aliases:
+                return canonical
+
+    cleaned = re.sub(r'难易度\s*[:：]?', '', s)
+    for aliases, canonical in _DIFFICULTY_PATTERNS:
+        for alias in aliases:
+            if alias in cleaned:
+                return canonical
+    return ''
+
+
+def normalize_question_type(text: str) -> str:
+    """规范化题型名称，消除括号、空白和常见简称差异。"""
+    s = re.sub(r'[\s()（）\[\]【】]+', '', text or '')
+    if not s:
+        return ''
+    return _QUESTION_TYPE_ALIASES.get(s, s)
+
+
 def extract_elem_content(elem) -> tuple[str, List[str]]:
-    """提取节点的纯文本和去重后的图片链接列表。"""
+    """提取节点的纯文本和去重后的图片链接列表（支持懒加载属性兜底）。"""
     if elem is None:
         return '', []
     raw_text = ''.join(elem.xpath('.//text()'))
     text = normalize_text(raw_text)
     imgs: List[str] = []
     seen = set()
-    for src in elem.xpath('.//img/@src'):
-        s = normalize_image_url(src)
-        if s and s not in seen:
-            seen.add(s)
-            imgs.append(s)
+    for img in elem.xpath('.//img'):
+        resolved = ''
+        for attr in ('src', 'data-original', 'data-src', 'original'):
+            val = img.attrib.get(attr, '')
+            norm = normalize_image_url(val)
+            if norm:
+                resolved = norm
+                break
+        if resolved and resolved not in seen:
+            seen.add(resolved)
+            imgs.append(resolved)
     return text, imgs
 
 
@@ -103,6 +159,40 @@ class ExportCancelledError(RuntimeError):
     """用户主动取消导出任务时抛出。"""
 
 
+class SessionExpiredError(RuntimeError):
+    """学习通登录态已失效，需要重新登录。"""
+
+
+def _is_login_redirect_response(resp) -> bool:
+    """判断 HTTP 响应是否表明登录态失效（对 Mock 响应安全）。"""
+    status_code = getattr(resp, 'status_code', None)
+    if isinstance(status_code, int) and status_code in (401, 403):
+        return True
+    url = getattr(resp, 'url', None)
+    if isinstance(url, str):
+        low_url = url.lower()
+        if 'passport2.chaoxing.com/login' in low_url or 'passport2.chaoxing.com/mlogin' in low_url:
+            return True
+    text = getattr(resp, 'text', None)
+    if isinstance(text, str) and text:
+        low_text = text.lower()
+        if 'id="fanyalogin"' in low_text or 'passport2.chaoxing.com/fanyalogin' in low_text:
+            return True
+    return False
+
+
+def _parse_json_or_session_error(resp) -> dict:
+    try:
+        return resp.json()
+    except ValueError as exc:
+        text = getattr(resp, 'text', '')
+        if isinstance(text, str):
+            low = text.lower()
+            if _is_login_redirect_response(resp) or ('<html' in low and 'login' in low):
+                raise SessionExpiredError('登录会话已失效，请重新登录') from exc
+        raise exc
+
+
 class ChaoxingClient:
     def __init__(self, timeout: int = 20, proxy: str = ''):
         self.default_headers = {
@@ -113,6 +203,7 @@ class ChaoxingClient:
         self.proxies: Dict[str, str] = {}
         self.set_proxy(proxy)
         self.exam_base = 'https://mooc1.chaoxing.com/exam-ans'
+        self.last_export_stats: Optional[dict] = None
 
     def set_proxy(self, proxy: str):
         p = (proxy or '').strip()
@@ -122,23 +213,43 @@ class ChaoxingClient:
             self.proxies = {}
         self.client.proxies = dict(self.proxies)
 
+    def clone_worker_session(self) -> Session:
+        """创建复制当前 Cookies 与代理的独立线程 Session（用于并发扫描）。"""
+        s = Session()
+        adapter = HTTPAdapter(pool_connections=16, pool_maxsize=16)
+        s.mount('https://', adapter)
+        s.mount('http://', adapter)
+        s.cookies.update(self.client.cookies)
+        s.proxies = dict(self.proxies)
+        return s
+
     @wraps(requests.get)
     def get(self, url, **kwargs):
+        check_session = kwargs.pop('check_session', True)
+        target_session = kwargs.pop('session', None) or self.client
         temp_headers = self.default_headers.copy()
         temp_headers.update(kwargs['headers'] if 'headers' in kwargs else {})
         kwargs['headers'] = temp_headers
         kwargs.setdefault('proxies', self.proxies)
         kwargs.setdefault('timeout', self.timeout)
-        return self.client.get(url, **kwargs)
+        resp = target_session.get(url, **kwargs)
+        if check_session and _is_login_redirect_response(resp):
+            raise SessionExpiredError('登录会话已失效，请重新登录')
+        return resp
 
     @wraps(requests.post)
     def post(self, url, **kwargs):
+        check_session = kwargs.pop('check_session', True)
+        target_session = kwargs.pop('session', None) or self.client
         temp_headers = self.default_headers.copy()
         temp_headers.update(kwargs['headers'] if 'headers' in kwargs else {})
         kwargs['headers'] = temp_headers
         kwargs.setdefault('proxies', self.proxies)
         kwargs.setdefault('timeout', self.timeout)
-        return self.client.post(url, **kwargs)
+        resp = target_session.post(url, **kwargs)
+        if check_session and _is_login_redirect_response(resp):
+            raise SessionExpiredError('登录会话已失效，请重新登录')
+        return resp
 
     def login(self, username: str, password: str) -> str:
         """登录超星学习通，不保存任何凭证到本地。"""
@@ -158,7 +269,7 @@ class ChaoxingClient:
             'forbidotherlogin': '0',
             'validate': None,
         }
-        resp = self.post(api, data=data)
+        resp = self.post(api, data=data, check_session=False)
         resp.raise_for_status()
         res_json = resp.json()
         logger.debug('login response status={}', res_json.get('status'))
@@ -233,7 +344,7 @@ class ChaoxingClient:
             raise RuntimeError(f'无法提取课程 {course_id} 的 openc 或 examEnc，可能不是有效课程页')
         return openc, exam_enc, t
 
-    def get_mooc2_qbank_count(self, course_id, class_id, cpi) -> int:
+    def get_mooc2_qbank_count(self, course_id, class_id, cpi, session: Optional[Session] = None) -> int:
         resp = self.get(
             f'{self.exam_base}/mooc2/exam/exam-question-count',
             params={
@@ -243,9 +354,11 @@ class ChaoxingClient:
                 'createType': '0',
                 'doNoRepeat': 'false',
             },
+            session=session,
         )
         resp.raise_for_status()
-        return int(resp.json().get('count', 0))
+        data = _parse_json_or_session_error(resp)
+        return int(data.get('count', 0))
 
     def get_mooc2_qbank_dirs(self, course_id, class_id, cpi) -> List[dict]:
         resp = self.get(
@@ -398,18 +511,29 @@ class ChaoxingClient:
             answer_str = '\n'.join(ans_parts)
 
             analysis_parts: List[str] = []
+            analysis_imgs: List[str] = []
+            seen_ana_imgs = set()
             difficulty = ''
             for ana_node in qdiv.xpath('.//*[contains(@class, "qtAnalysis")]'):
-                t_str, _ = extract_elem_content(ana_node)
-                if t_str:
+                t_str, ana_img_list = extract_elem_content(ana_node)
+                if t_str and t_str not in analysis_parts:
                     analysis_parts.append(t_str)
+                for img_u in ana_img_list:
+                    if img_u not in seen_ana_imgs:
+                        seen_ana_imgs.add(img_u)
+                        analysis_imgs.append(img_u)
             for diff_node in qdiv.xpath('.//div[contains(@class, "analysis")]'):
-                t_str = normalize_text(''.join(diff_node.xpath('.//text()')))
+                t_str, diff_img_list = extract_elem_content(diff_node)
                 if t_str:
-                    analysis_parts.append(t_str)
-                    m_diff = re.search(r'[（(](易|中|难)[）)]', t_str)
-                    if m_diff:
-                        difficulty = m_diff.group(1)
+                    if t_str not in analysis_parts:
+                        analysis_parts.append(t_str)
+                    norm_d = normalize_difficulty_label(t_str)
+                    if norm_d:
+                        difficulty = norm_d
+                for img_u in diff_img_list:
+                    if img_u not in seen_ana_imgs:
+                        seen_ana_imgs.add(img_u)
+                        analysis_imgs.append(img_u)
             analysis_str = ' | '.join(analysis_parts)
 
             questions.append({
@@ -424,6 +548,7 @@ class ChaoxingClient:
                 'answer': answer_str,
                 'answer_images': ans_imgs,
                 'analysis': analysis_str,
+                'analysis_images': analysis_imgs,
             })
         return questions
 
@@ -455,24 +580,25 @@ class ChaoxingClient:
         resp.raise_for_status()
         html = HTML(resp.text)
 
-        pattern = re.compile(rf"goTest\(['\"]?{re.escape(str(course_id))}['\"]?,(\d+),(\d+),")
-        fallback = None
+        pattern = re.compile(rf"goTest\(\s*['\"]?{re.escape(str(course_id))}['\"]?\s*,\s*(\d+)\s*,\s*(\d+)\s*,")
         for li in html.xpath('//li'):
+            li_text = ''.join(li.xpath('.//text()'))
+            if target_title not in li_text:
+                continue
             onclick = li.attrib.get('onclick', '') or ''.join(li.xpath('.//@onclick'))
             m = pattern.search(onclick)
-            if not m:
-                continue
-            pair = (m.group(1), m.group(2))
-            if fallback is None:
-                fallback = pair
-            li_text = ''.join(li.xpath('.//text()'))
-            if target_title in li_text:
-                return pair
-        if fallback is not None:
-            return fallback
-        m = pattern.search(resp.text)
-        if m:
-            return m.group(1), m.group(2)
+            if m:
+                return m.group(1), m.group(2)
+
+        # 兜底：若页面结构非 li 包裹，则仅在明确包含 target_title 的元素及其祖先节点中查找 goTest
+        for elem in html.xpath(f'//*[contains(normalize-space(.), "{target_title}")]'):
+            cur = elem
+            while cur is not None:
+                onclick = cur.attrib.get('onclick', '')
+                m = pattern.search(onclick)
+                if m:
+                    return m.group(1), m.group(2)
+                cur = cur.getparent()
         return None, None
 
     def fetch_mooc2_selftest_batch(
@@ -527,7 +653,7 @@ class ChaoxingClient:
             try:
                 r_create = self.post(f'{self.exam_base}/mooc2/exam/create-self-test', data=payload)
                 r_create.raise_for_status()
-                cj = r_create.json()
+                cj = _parse_json_or_session_error(r_create)
                 if not cj.get('status'):
                     msg = cj.get('msg', '')
                     if '正在生成' in msg or 'pending' in msg.lower():
@@ -548,7 +674,7 @@ class ChaoxingClient:
                         params={'courseId': course_id, 'classId': class_id, 'cpi': cpi, 'taskId': task_id},
                     )
                     r_stat.raise_for_status()
-                    sj = r_stat.json()
+                    sj = _parse_json_or_session_error(r_stat)
                     status = sj.get('taskStatus')
                     if status == 'ok':
                         paper_ok = True
@@ -560,6 +686,11 @@ class ChaoxingClient:
                     raise TimeoutError(f'等待自测组卷超时 (taskId={task_id})')
 
                 t_id, rel_id = self._find_created_test_in_list(course_id, class_id, cpi, openc, exam_enc, t, title)
+                if not t_id or not rel_id:
+                    if stop_event and stop_event.is_set():
+                        raise ExportCancelledError('用户已停止导出任务')
+                    time.sleep(1.0)
+                    t_id, rel_id = self._find_created_test_in_list(course_id, class_id, cpi, openc, exam_enc, t, title)
                 if not t_id or not rel_id:
                     raise RuntimeError(f'在自测列表中未找到刚创建的临时试卷 ({title})')
 
@@ -581,7 +712,7 @@ class ChaoxingClient:
                 )
                 r_paper.raise_for_status()
                 return self.parse_mooc2_paper_questions(r_paper.text, chapter_name=chapter_name)
-            except ExportCancelledError:
+            except (ExportCancelledError, SessionExpiredError):
                 raise
             except Exception as exc:
                 last_err = exc
@@ -589,19 +720,25 @@ class ChaoxingClient:
                 self._cancel_pending_self_tasks(course_id, class_id, cpi)
                 time.sleep(2)
             finally:
-                if auto_clean and t_id:
+                if auto_clean and t_id and str(title).startswith('tmp_'):
                     self._delete_mooc2_selftest(t_id, class_id)
 
         raise RuntimeError(f'批次 [{title}] 连续 {attempts} 次失败: {last_err}')
 
     @staticmethod
     def _question_fingerprint(q: dict):
-        return (
-            q.get('type', ''),
+        key = (
+            normalize_question_type(q.get('type', '')),
             q.get('question', ''),
-            tuple(q.get('options', [])),
+            tuple(q.get('question_images') or []),
+            tuple(q.get('options') or []),
+            tuple(tuple(x or []) for x in (q.get('option_images') or [])),
             q.get('answer', ''),
+            tuple(q.get('answer_images') or []),
         )
+        if not any((key[1], key[2], key[3], any(key[4]))):
+            return (*key, q.get('id', ''))
+        return key
 
     @staticmethod
     def _build_dir_batches(dirs: List[dict], max_batch_size: int):
@@ -636,6 +773,7 @@ class ChaoxingClient:
         include_unclassified_extra: bool = True,
         deduplicate: bool = False,
         auto_clean: bool = True,
+        continue_on_batch_error: bool = True,
         progress_cb: ProgressCallback = None,
         log_cb: LogCallback = None,
         stop_event: Optional[threading.Event] = None,
@@ -661,6 +799,7 @@ class ChaoxingClient:
         easy_items = preview['easy']
 
         if total_qbank <= 0:
+            self.last_export_stats = {'expected_count': 0, 'actual_count': 0, 'truncated_dirs': []}
             _emit_log(log_cb, f'课程 [{course_name}] ({course_id}) 未开通自测或自测题库为 0 题，已跳过导出。')
             return []
 
@@ -673,10 +812,17 @@ class ChaoxingClient:
         filter_types = None
         filter_easy = None
         run_unclassified_extra = False
+        chosen_dirs: List[dict] = []
+        chosen_types: List[dict] = []
+        chosen_easy: List[dict] = []
+        selected_dirs_for_check: List[dict] = []
+        expected_count = total_qbank
 
         if mode == 'all':
+            selected_dirs_for_check = list(dirs)
             dir_batches = self._build_dir_batches(dirs, max_batch_size)
             run_unclassified_extra = include_unclassified_extra
+            expected_count = total_qbank
             if not dirs:
                 for item in easy_items:
                     num = min(item['count'], max_batch_size)
@@ -698,15 +844,20 @@ class ChaoxingClient:
         elif mode == 'chapters':
             selected_chapters = set(scope.get('chapters') or [])
             chosen_dirs = [d for d in dirs if d['chapter'] in selected_chapters]
+            selected_dirs_for_check = list(chosen_dirs)
             dir_batches = self._build_dir_batches(chosen_dirs, max_batch_size)
+            expected_count = sum(d['count'] for d in chosen_dirs)
 
         elif mode == 'dirs':
             selected_keys = {tuple(x) for x in (scope.get('dir_ids') or [])}
             chosen_dirs = [d for d in dirs if tuple(d['dirs']) in selected_keys]
+            selected_dirs_for_check = list(chosen_dirs)
             dir_batches = self._build_dir_batches(chosen_dirs, max_batch_size)
+            expected_count = sum(d['count'] for d in chosen_dirs)
 
         elif mode == 'types':
             chosen_types = scope.get('types') or []
+            expected_count = sum(it['count'] for it in chosen_types)
             if chosen_types:
                 if sum(it['count'] for it in chosen_types) <= max_batch_size:
                     st_num = sum(it['count'] for it in chosen_types)
@@ -724,13 +875,15 @@ class ChaoxingClient:
                         ))
                 else:
                     # 包含超过单批 500 题上限的题型：通过章节全量拉取后精准过滤
+                    selected_dirs_for_check = list(dirs)
                     dir_batches = self._build_dir_batches(dirs, max_batch_size)
-                    filter_types = {it['name'] for it in chosen_types}
+                    filter_types = {normalize_question_type(it['name']) for it in chosen_types}
                     if include_unclassified_extra:
                         run_unclassified_extra = True
 
         elif mode == 'easy':
             chosen_easy = scope.get('easy') or []
+            expected_count = sum(it['count'] for it in chosen_easy)
             if chosen_easy:
                 if sum(it['count'] for it in chosen_easy) <= max_batch_size:
                     num = sum(it['count'] for it in chosen_easy)
@@ -747,120 +900,232 @@ class ChaoxingClient:
                             '',
                         ))
                 else:
+                    selected_dirs_for_check = list(dirs)
                     dir_batches = self._build_dir_batches(dirs, max_batch_size)
-                    filter_easy = {it['name'] for it in chosen_easy}
+                    filter_easy = {normalize_difficulty_label(it['name']) or it['name'].strip() for it in chosen_easy}
                     if include_unclassified_extra:
                         run_unclassified_extra = True
 
+        truncated_dirs = [d for d in selected_dirs_for_check if d['count'] > max_batch_size]
+        for td in truncated_dirs:
+            _emit_log(
+                log_cb,
+                f"[警告] 目录 [{td['chapter']} / {td['name']}] 含 {td['count']} 题，"
+                f"超过单批上限 {max_batch_size}，已按上限截断抓取（可能存在漏题）",
+            )
+
         extra_plans = []
         if run_unclassified_extra:
-            for item in easy_items:
-                if item['easy'] in (0, 2):
+            if mode == 'types':
+                for it in chosen_types:
+                    num = min(it['count'], max_batch_size)
+                    extra_plans.append((
+                        f"补充_题型_{it['name']}", '2', num,
+                        {'select_types': [{'selectNum': num, 'type': it['type'], 'typeId': it['typeId']}]},
+                        '补充未归类',
+                    ))
+            elif mode == 'easy':
+                for item in chosen_easy:
                     num = min(item['count'], max_batch_size)
                     extra_plans.append((
                         f"补充_难度_{item['name']}", '3', num,
-                        {'select_easy': [{'selectNum': num, 'easy': item['easy']}]}, '补充未归类',
+                        {'select_easy': [{'selectNum': num, 'easy': item['easy']}]},
+                        '补充未归类',
                     ))
-            small_types = [it for it in type_items if it['type'] in (4, 7)]
-            if small_types and sum(it['count'] for it in small_types) <= max_batch_size:
-                st_num = sum(it['count'] for it in small_types)
-                extra_plans.append((
-                    '补充_简答计算', '2', st_num,
-                    {'select_types': [{'selectNum': it['count'], 'type': it['type'], 'typeId': it['typeId']} for it in small_types]},
-                    '补充未归类',
-                ))
-            for it in type_items:
-                if it['type'] == 2:
-                    num = min(it['count'], max_batch_size)
+            else:
+                for item in sorted(easy_items, key=lambda x: x['count']):
+                    if item['count'] <= max_batch_size:
+                        num = item['count']
+                        extra_plans.append((
+                            f"补充_难度_{item['name']}", '3', num,
+                            {'select_easy': [{'selectNum': num, 'easy': item['easy']}]},
+                            '补充未归类',
+                        ))
+
+                small_types = [it for it in sorted(type_items, key=lambda x: x['count']) if it['count'] <= max_batch_size]
+                bin_items: List[dict] = []
+                bin_sum = 0
+                bin_idx = 0
+                for it in small_types:
+                    if bin_items and bin_sum + it['count'] > max_batch_size:
+                        bin_idx += 1
+                        label = f"补充_题型组合_{bin_idx}"
+                        extra_plans.append((
+                            label, '2', bin_sum,
+                            {'select_types': [{'selectNum': x['count'], 'type': x['type'], 'typeId': x['typeId']} for x in bin_items]},
+                            '补充未归类',
+                        ))
+                        bin_items = []
+                        bin_sum = 0
+                    bin_items.append(it)
+                    bin_sum += it['count']
+                if bin_items:
+                    if bin_idx == 0 and len(bin_items) == 1:
+                        label = f"补充_{bin_items[0]['name']}"
+                    else:
+                        bin_idx += 1
+                        label = f"补充_题型组合_{bin_idx}"
                     extra_plans.append((
-                        '补充_填空题', '2', num,
-                        {'select_types': [{'selectNum': num, 'type': it['type'], 'typeId': it['typeId']}]},
+                        label, '2', bin_sum,
+                        {'select_types': [{'selectNum': x['count'], 'type': x['type'], 'typeId': x['typeId']} for x in bin_items]},
                         '补充未归类',
                     ))
 
         total_steps = len(dir_batches) + len(direct_plans) + len(extra_plans)
         if total_steps == 0:
+            self.last_export_stats = {
+                'expected_count': expected_count,
+                'actual_count': 0,
+                'truncated_dirs': [{'chapter': d['chapter'], 'name': d['name'], 'count': d['count']} for d in truncated_dirs],
+            }
             _emit_log(log_cb, '当前筛选范围没有可抽取的批次，未抓取到题目。')
             return []
 
         _emit_log(log_cb, f'课程 [{course_name}] ({course_id}) 题库总量 {total_qbank}，共规划 {total_steps} 个抓取批次')
 
         all_questions: List[dict] = []
+        failed_batches: List[dict] = []
+        seen_ids: set[str] = set()
         seen_fps = set()
         step_done = 0
 
         def _append_questions(qs_list: List[dict], enforce_dedup: bool) -> int:
             added = 0
             for q in qs_list:
-                if filter_types is not None and q.get('type') not in filter_types:
+                if filter_types is not None and normalize_question_type(q.get('type', '')) not in filter_types:
                     continue
-                if filter_easy is not None and q.get('difficulty') not in filter_easy:
+                if filter_easy is not None and normalize_difficulty_label(q.get('difficulty', '')) not in filter_easy:
                     continue
+                qid = str(q.get('id') or '').strip()
                 fp = self._question_fingerprint(q)
-                if enforce_dedup and fp in seen_fps:
+                if enforce_dedup and ((qid and qid in seen_ids) or (fp in seen_fps)):
                     continue
+                if qid:
+                    seen_ids.add(qid)
                 seen_fps.add(fp)
                 all_questions.append(q)
                 added += 1
             return added
 
-        # 1. 目录分批抓取
-        for idx, (chap, select_dirs, batch_cnt) in enumerate(dir_batches, 1):
+        def _run_batch(stage: str, label: str, enforce_dedup: bool, fetch_kwargs: dict, log_prefix: str) -> None:
+            nonlocal step_done
             if stop_event and stop_event.is_set():
                 raise ExportCancelledError('用户已停止导出任务')
-            title = f'tmp_dir_{run_tag}_{idx}'
-            _emit_log(log_cb, f'[{step_done + 1}/{total_steps}] 抓取章节 [{chap}] ({batch_cnt} 题)...')
-            qs = self.fetch_mooc2_selftest_batch(
-                course_id, class_id, cpi, openc, exam_enc, t,
-                title=title, select_type='1', question_num=batch_cnt,
-                select_dirs=select_dirs, chapter_name=chap,
-                max_retries=max_retries, poll_interval=poll_interval,
-                auto_clean=auto_clean, stop_event=stop_event,
-            )
-            added = _append_questions(qs, enforce_dedup=deduplicate)
+            _emit_log(log_cb, f'[{step_done + 1}/{total_steps}] 抓取 {log_prefix}...')
+            try:
+                qs = self.fetch_mooc2_selftest_batch(
+                    course_id, class_id, cpi, openc, exam_enc, t,
+                    max_retries=max_retries, poll_interval=poll_interval,
+                    auto_clean=auto_clean, stop_event=stop_event, **fetch_kwargs,
+                )
+            except (ExportCancelledError, SessionExpiredError):
+                raise
+            except Exception as exc:
+                if not continue_on_batch_error:
+                    raise
+                failed_batches.append({'stage': stage, 'label': label, 'error': str(exc)})
+                step_done += 1
+                _emit_log(log_cb, f'[错误] 批次 [{label}] 抓取失败（已跳过并保留其余进度）: {exc}')
+                _emit_progress(progress_cb, step_done, total_steps, f'批次 [{label}] 失败已跳过，累计 {len(all_questions)} 题')
+                return
+
+            added = _append_questions(qs, enforce_dedup=enforce_dedup)
             step_done += 1
-            _emit_progress(progress_cb, step_done, total_steps, f'章节 [{chap}] 完成，累计 {len(all_questions)} 题')
-            _emit_log(log_cb, f'章节 [{chap}] 返回 {len(qs)} 题，保留 {added} 题，累计 {len(all_questions)} 题')
+            if stage == 'extra':
+                _emit_progress(progress_cb, step_done, total_steps, f'[{label}] 新增 {added} 题，累计 {len(all_questions)} 题')
+                _emit_log(log_cb, f'[{label}] 返回 {len(qs)} 题，新增 {added} 题，累计 {len(all_questions)} 题')
+            elif stage == 'dir':
+                _emit_progress(progress_cb, step_done, total_steps, f'章节 [{label}] 完成，累计 {len(all_questions)} 题')
+                _emit_log(log_cb, f'章节 [{label}] 返回 {len(qs)} 题，保留 {added} 题，累计 {len(all_questions)} 题')
+            else:
+                _emit_progress(progress_cb, step_done, total_steps, f'[{label}] 完成，累计 {len(all_questions)} 题')
+                _emit_log(log_cb, f'[{label}] 返回 {len(qs)} 题，保留 {added} 题，累计 {len(all_questions)} 题')
+
+        # 1. 目录分批抓取
+        for idx, (chap, select_dirs, batch_cnt) in enumerate(dir_batches, 1):
+            _run_batch(
+                stage='dir',
+                label=chap,
+                enforce_dedup=deduplicate,
+                fetch_kwargs={
+                    'title': f'tmp_dir_{run_tag}_{idx}',
+                    'select_type': '1',
+                    'question_num': batch_cnt,
+                    'select_dirs': select_dirs,
+                    'chapter_name': chap,
+                },
+                log_prefix=f'章节 [{chap}] ({batch_cnt} 题)',
+            )
 
         # 2. 按题型/难度直接抽取批次
         for idx, (label, s_type, num, kw, chap) in enumerate(direct_plans, 1):
-            if stop_event and stop_event.is_set():
-                raise ExportCancelledError('用户已停止导出任务')
-            title = f'tmp_direct_{run_tag}_{idx}'
-            _emit_log(log_cb, f'[{step_done + 1}/{total_steps}] 抓取 [{label}] ({num} 题)...')
-            qs = self.fetch_mooc2_selftest_batch(
-                course_id, class_id, cpi, openc, exam_enc, t,
-                title=title, select_type=s_type, question_num=num,
-                chapter_name=chap, max_retries=max_retries, poll_interval=poll_interval,
-                auto_clean=auto_clean, stop_event=stop_event, **kw,
+            _run_batch(
+                stage='direct',
+                label=label,
+                enforce_dedup=deduplicate or (len(direct_plans) > 1),
+                fetch_kwargs={
+                    'title': f'tmp_direct_{run_tag}_{idx}',
+                    'select_type': s_type,
+                    'question_num': num,
+                    'chapter_name': chap,
+                    **kw,
+                },
+                log_prefix=f'[{label}] ({num} 题)',
             )
-            added = _append_questions(qs, enforce_dedup=deduplicate or (len(direct_plans) > 1))
-            step_done += 1
-            _emit_progress(progress_cb, step_done, total_steps, f'[{label}] 完成，累计 {len(all_questions)} 题')
-            _emit_log(log_cb, f'[{label}] 返回 {len(qs)} 题，保留 {added} 题，累计 {len(all_questions)} 题')
 
         # 3. 补充未归类散题
         if extra_plans:
-            need_extra = (mode != 'all') or (total_qbank > len(all_questions))
             for e_idx, (label, s_type, e_num, kw, chap) in enumerate(extra_plans, 1):
-                if not need_extra:
+                if mode == 'all' and len(all_questions) >= total_qbank:
                     step_done += 1
-                    _emit_progress(progress_cb, step_done, total_steps, f'跳过 [{label}]')
+                    _emit_progress(progress_cb, step_done, total_steps, f'已达题库总量，跳过 [{label}]')
                     continue
-                if stop_event and stop_event.is_set():
-                    raise ExportCancelledError('用户已停止导出任务')
-                title = f'tmp_extra_{run_tag}_{e_idx}'
-                _emit_log(log_cb, f'[{step_done + 1}/{total_steps}] 抓取 [{label}] ({e_num} 题)...')
-                qs = self.fetch_mooc2_selftest_batch(
-                    course_id, class_id, cpi, openc, exam_enc, t,
-                    title=title, select_type=s_type, question_num=e_num,
-                    chapter_name=chap, max_retries=max_retries, poll_interval=poll_interval,
-                    auto_clean=auto_clean, stop_event=stop_event, **kw,
+                _run_batch(
+                    stage='extra',
+                    label=label,
+                    enforce_dedup=True,
+                    fetch_kwargs={
+                        'title': f'tmp_extra_{run_tag}_{e_idx}',
+                        'select_type': s_type,
+                        'question_num': e_num,
+                        'chapter_name': chap,
+                        **kw,
+                    },
+                    log_prefix=f'[{label}] ({e_num} 题)',
                 )
-                added = _append_questions(qs, enforce_dedup=True)
-                step_done += 1
-                _emit_progress(progress_cb, step_done, total_steps, f'[{label}] 新增 {added} 题，累计 {len(all_questions)} 题')
-                _emit_log(log_cb, f'[{label}] 返回 {len(qs)} 题，新增 {added} 题，累计 {len(all_questions)} 题')
+
+        if not all_questions and failed_batches:
+            self.last_export_stats = {
+                'expected_count': expected_count,
+                'actual_count': 0,
+                'truncated_dirs': [{'chapter': d['chapter'], 'name': d['name'], 'count': d['count']} for d in truncated_dirs],
+                'failed_batches': failed_batches,
+            }
+            raise RuntimeError(
+                f"所有抓取批次均失败（共 {len(failed_batches)} 批），最后错误: {failed_batches[-1]['error']}"
+            )
+
+        self.last_export_stats = {
+            'expected_count': expected_count,
+            'actual_count': len(all_questions),
+            'truncated_dirs': [{'chapter': d['chapter'], 'name': d['name'], 'count': d['count']} for d in truncated_dirs],
+            'failed_batches': failed_batches,
+        }
+        fail_suffix = f'，另有 {len(failed_batches)} 个批次失败已跳过' if failed_batches else ''
+        if len(all_questions) < expected_count:
+            gap = expected_count - len(all_questions)
+            hint = '可能因单目录超上限或平台存在未归类/超大散题'
+            if truncated_dirs:
+                hint = f'检测到 {len(truncated_dirs)} 个目录超过单批上限 {max_batch_size}，请查看上方警告'
+            _emit_log(
+                log_cb,
+                f'对账摘要：目标 {expected_count} 题，实际导出 {len(all_questions)} 题（差额 {gap} 题，{hint}{fail_suffix}）',
+            )
+        else:
+            _emit_log(
+                log_cb,
+                f'对账摘要：目标 {expected_count} 题，实际导出 {len(all_questions)} 题（已完整覆盖{fail_suffix}）',
+            )
 
         return all_questions
 
@@ -870,10 +1135,102 @@ class ChaoxingClient:
         """获取课程自测题库概览与可筛选范围。"""
         return self.preview_mooc2_course(course['course_id'], course['class_id'], course['cpi'])
 
-    def scan_course_metric(self, course: dict) -> tuple[int, str]:
+    def scan_course_metric(self, course: dict, session: Optional[Session] = None) -> tuple[int, str]:
         """扫描单门课程的自测题量。"""
-        cnt = self.get_mooc2_qbank_count(course['course_id'], course['class_id'], course['cpi'])
+        cnt = self.get_mooc2_qbank_count(course['course_id'], course['class_id'], course['cpi'], session=session)
         return cnt, f'{cnt} 题'
+
+    def scan_courses_metrics(
+        self,
+        courses: List[dict],
+        max_workers: int = 5,
+        progress_cb: ProgressCallback = None,
+        stop_event: Optional[threading.Event] = None,
+    ) -> dict:
+        """使用独立线程 Session 并发扫描课程题量，区分 0 题与扫描失败。"""
+        total = len(courses)
+        if total == 0:
+            return {'total': 0, 'scanned': 0, 'has_qbank': 0, 'failed': 0, 'cancelled': False}
+
+        workers = max(1, min(int(max_workers or 1), total))
+        tls = threading.local()
+        created_sessions: List[Session] = []
+        sess_lock = threading.Lock()
+        abort_event = threading.Event()
+        expired_err: List[SessionExpiredError] = []
+        done = 0
+        failed = 0
+
+        def _get_thread_session() -> Session:
+            sess = getattr(tls, 'session', None)
+            if sess is None:
+                sess = self.clone_worker_session()
+                tls.session = sess
+                with sess_lock:
+                    created_sessions.append(sess)
+            return sess
+
+        def _scan_one(item: dict) -> tuple[dict, Optional[int], Optional[str], Optional[Exception]]:
+            if abort_event.is_set() or (stop_event and stop_event.is_set()):
+                return item, None, None, ExportCancelledError('用户已停止扫描')
+            sess = _get_thread_session()
+            try:
+                try:
+                    cnt, label = self.scan_course_metric(item, session=sess)
+                except TypeError:
+                    cnt, label = self.scan_course_metric(item)
+                return item, cnt, label, None
+            except SessionExpiredError as exc:
+                abort_event.set()
+                return item, None, None, exc
+            except Exception as exc:
+                return item, None, None, exc
+
+        try:
+            with ThreadPoolExecutor(max_workers=workers) as pool:
+                futures = [pool.submit(_scan_one, item) for item in courses]
+                for fut in as_completed(futures):
+                    if stop_event and stop_event.is_set():
+                        abort_event.set()
+                    item, cnt, label, err = fut.result()
+                    if isinstance(err, ExportCancelledError):
+                        continue
+                    if isinstance(err, SessionExpiredError):
+                        if not expired_err:
+                            expired_err.append(err)
+                        for f in futures:
+                            f.cancel()
+                        continue
+                    done += 1
+                    if err is not None:
+                        failed += 1
+                        item['qbank_count'] = None
+                        item['qbank_label'] = '扫描失败'
+                        item['scan_error'] = str(err)
+                    else:
+                        item['qbank_count'] = cnt
+                        item['qbank_label'] = label
+                        item['scan_error'] = ''
+                    _emit_progress(progress_cb, done, total, f'已扫描 {done}/{total} 门课程')
+        finally:
+            for sess in created_sessions:
+                try:
+                    sess.close()
+                except Exception:
+                    pass
+
+        if expired_err:
+            raise expired_err[0]
+
+        has_qbank = sum(1 for c in courses if (c.get('qbank_count') or 0) > 0)
+        cancelled = bool(stop_event and stop_event.is_set())
+        return {
+            'total': total,
+            'scanned': done,
+            'has_qbank': has_qbank,
+            'failed': failed,
+            'cancelled': cancelled,
+        }
 
     def export_course_selftest(
         self,
@@ -886,6 +1243,7 @@ class ChaoxingClient:
         include_unclassified_extra: bool = True,
         deduplicate: bool = False,
         auto_clean: bool = True,
+        continue_on_batch_error: bool = True,
         progress_cb: ProgressCallback = None,
         log_cb: LogCallback = None,
         stop_event: Optional[threading.Event] = None,
@@ -904,6 +1262,7 @@ class ChaoxingClient:
             include_unclassified_extra=include_unclassified_extra,
             deduplicate=deduplicate,
             auto_clean=auto_clean,
+            continue_on_batch_error=continue_on_batch_error,
             progress_cb=progress_cb,
             log_cb=log_cb,
             stop_event=stop_event,

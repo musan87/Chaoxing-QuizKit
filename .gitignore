@@ -128,5 +128,6 @@ dmypy.json
 
 out/*
 out/
+logs/
 .DS_Store
 Thumbs.db

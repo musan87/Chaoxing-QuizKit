@@ -7,10 +7,12 @@
 theme: dark
 
 # -------------------- 导出格式与文件组织 --------------------
-# 导出格式列表（支持多选），可选: [txt, md, docx, pdf, json]
+# 导出格式列表（支持多选），可选: [txt, md, docx, pdf, json, html, xlsx, anki]
 export_formats: [txt, md]
 # 是否同时生成无答案刷题版（隐藏正确答案与解析，适用于 txt/md/docx/pdf）
 export_no_answer_edition: false
+# 无答案刷题版是否在文末附「参考答案速查表」
+no_answer_append_answer_key: false
 # 是否以散装分文件形式保存（true: 按章节或题型拆分为多个文件，false: 合并为单文件）
 bulk_files: false
 # 散装分文件时的拆分依据，可选: [chapter, type]（chapter=按章节，type=按题型）
@@ -39,7 +41,7 @@ image_max_width_px: 1200
 pdf_font_path: ''
 
 # -------------------- 导出范围默认设置 --------------------
-# 默认导出范围模式，可选: [all, chapters, types, easy]
+# 默认导出范围模式，可选: [all, chapters, dirs, types, easy]
 default_range_mode: all
 # 全量导出时，是否额外按难度/题型补充抓取未归入文件夹的散题
 include_unclassified_extra: true
@@ -53,6 +55,12 @@ request_timeout: 20
 poll_interval_sec: 2.0
 # 单批次失败最大重试次数
 max_retries: 2
+# 课程题量并发扫描线程数（1-16）
+scan_concurrency: 5
+# 图片并发下载线程数（1-16）
+image_download_concurrency: 6
+# 单批次连续失败时是否跳过该批并保留其余已抓题目
+continue_on_batch_error: true
 # 每批抓取完成后是否自动删除账号中的临时自测卷
 auto_clean_temp_tests: true
 # HTTP/HTTPS 代理地址（如 http://127.0.0.1:7890，留空表示不使用代理）

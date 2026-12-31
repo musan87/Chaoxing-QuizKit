@@ -1,0 +1,42 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "chaoxing-quizkit"
+version = "1.2.0"
+description = "超星学习通个人课程自测题库导出工具箱（TUI 交互界面 + 多格式离线刷题导出）"
+readme = "README.md"
+license = { file = "LICENSE" }
+requires-python = ">=3.10"
+dependencies = [
+    "lxml>=5.0.0",
+    "requests>=2.31.0",
+    "loguru>=0.7.0",
+    "pycryptodome>=3.19.0",
+    "pyyaml>=6.0.0",
+    "textual>=1.0.0",
+    "python-docx>=1.1.0",
+    "reportlab>=4.0.0",
+    "Pillow>=10.0.0",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=8.0.0", "pyinstaller>=6.0.0"]
+
+[project.scripts]
+chaoxing-quizkit = "main:main"
+
+[tool.setuptools]
+py-modules = [
+    "main",
+    "config",
+    "chaoxing_client",
+    "exporter",
+    "exporters_extra",
+    "tui_app",
+    "tui_modals",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

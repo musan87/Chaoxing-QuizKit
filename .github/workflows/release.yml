@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Release tag name (e.g. v1.0.0)'
+        description: 'Release tag name (e.g. v1.2.0)'
         required: true
-        default: 'v1.0.0'
+        default: 'v1.2.0'
 
 permissions:
   contents: write
@@ -32,17 +32,31 @@ jobs:
         shell: pwsh
         run: |
           python -m pip install --upgrade pip
-          pip install --prefer-binary -r requirements.txt pyinstaller
+          pip install --prefer-binary -r requirements.txt pyinstaller pytest
 
-      - name: Verify Python compilation
+      - name: Verify Python compilation and run tests
         shell: pwsh
         run: |
-          python -m py_compile main.py tui_app.py config.py exporter.py chaoxing_client.py
+          python -m py_compile main.py tui_app.py tui_modals.py config.py exporter.py exporters_extra.py chaoxing_client.py
+          pytest -q
 
       - name: Build single-file EXE
         shell: pwsh
         run: |
           .\build_exe.ps1
+
+      - name: Generate SHA256 checksum
+        id: checksum
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $hash = (Get-FileHash -Path .\dist\Chaoxing-QuizKit.exe -Algorithm SHA256).Hash.ToLower()
+          [System.IO.File]::WriteAllText(
+            '.\dist\SHA256SUMS.txt',
+            "$hash  Chaoxing-QuizKit.exe`n",
+            [System.Text.UTF8Encoding]::new($false)
+          )
+          Add-Content -Path $env:GITHUB_OUTPUT -Value "sha256=$hash"
 
       - name: Publish GitHub Release
         shell: pwsh
@@ -51,6 +65,7 @@ jobs:
           EVENT_NAME: ${{ github.event_name }}
           REF_NAME: ${{ github.ref_name }}
           INPUT_TAG: ${{ inputs.tag }}
+          EXE_SHA256: ${{ steps.checksum.outputs.sha256 }}
         run: |
           $ErrorActionPreference = 'Stop'
           $tag = if ($env:EVENT_NAME -eq 'push') { $env:REF_NAME } else { $env:INPUT_TAG }
@@ -62,16 +77,23 @@ jobs:
             '超星学习通个人课程自测题库导出工具箱（TUI 交互界面 + 图文多格式导出）。',
             '',
             '### 主要特性',
-            '- 个人课表精准识别与一键扫描自测题量',
-            '- 导出前题库概览（总题量、章节、题型、难度分布）与灵活范围筛选',
-            '- 支持 TXT / Markdown / Word (.docx) / PDF (.pdf) / JSON 多格式导出，可选无答案刷题版及按章节/题型拆分',
-            '- 按纯课程名归档至 `out/<课程名>/`，默认每种格式仅输出 1 份文件',
-            '- 默认下载题目/答案图片到本地并直接内嵌至 Word / PDF / Markdown',
+            '- 个人课表精准识别、多线程并发扫描自测题量（区分 0 题与扫描失败）与会话过期平滑重登',
+            '- 导出前题库概览与精细筛选（全部 / 章节 / 小节文件夹 / 题型 / 难度），支持多课程批量队列导出与单批失败容错',
+            '- 支持 8 种导出格式：TXT / Markdown / Word (.docx) / PDF (.pdf) / 交互式刷题网页 (.html) / Excel (.xlsx) / Anki 记忆卡片 (.tsv) / JSON',
+            '- 可选无答案刷题版（支持文末附参考答案速查表）及按章节/题型拆分，PDF 内置章节书签、页眉页码与防跨页',
+            '- 按纯课程名归档至 `out/<课程名>/`，同名不同课程自动分目录防覆盖；支持本地 JSON 离线二次转换（TUI 历史页 & CLI `convert` 子命令）',
+            '- 默认并发下载题目/答案/解析图片到本地，直接内嵌至 Word / PDF / Markdown 及单文件 HTML（base64 离线可读）',
             '- 可视化配置中心（快捷配置 / 完整配置 / YAML 编辑）与亮/暗主题切换（`Ctrl+T`）',
-            '- 不保存账号密码或 Cookie，登录全程 HTTPS 加密传输',
+            '- 不保存账号密码或 Cookie，登录全程 HTTPS 加密传输，本地仅输出脱敏滚动运行日志 `logs/quizkit.log`',
             '',
             '### 使用方式',
-            '下载 `Chaoxing-QuizKit.exe` 放到任意目录后双击运行即可（Windows 64 位，无需 Python 环境）。'
+            '- **TUI 交互界面**：下载 `Chaoxing-QuizKit.exe` 放到任意目录后双击运行即可（Windows 64 位，无需 Python 环境）。',
+            '- **CLI 离线转换**：`Chaoxing-QuizKit.exe convert out/课程名/课程名.json -f html,xlsx,anki,pdf --no-answer --append-answer-key`',
+            '',
+            '### SHA256 校验值',
+            '```text',
+            "$($env:EXE_SHA256)  Chaoxing-QuizKit.exe",
+            '```'
           )
           $notesFile = Join-Path $env:RUNNER_TEMP 'release-notes.md'
           [System.IO.File]::WriteAllText($notesFile, ($notesLines -join "`n"), [System.Text.UTF8Encoding]::new($false))
@@ -82,11 +104,11 @@ jobs:
           $ErrorActionPreference = 'Stop'
 
           if ($exists) {
-            gh release upload $tag .\dist\Chaoxing-QuizKit.exe --clobber
+            gh release upload $tag .\dist\Chaoxing-QuizKit.exe .\dist\SHA256SUMS.txt --clobber
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
             gh release edit $tag --draft=false --title "Chaoxing-QuizKit $tag" --notes-file $notesFile
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           } else {
-            gh release create $tag .\dist\Chaoxing-QuizKit.exe --title "Chaoxing-QuizKit $tag" --notes-file $notesFile
+            gh release create $tag .\dist\Chaoxing-QuizKit.exe .\dist\SHA256SUMS.txt --title "Chaoxing-QuizKit $tag" --notes-file $notesFile
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           }

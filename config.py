@@ -6,10 +6,12 @@ from typing import Any, List
 
 import yaml
 
-VALID_FORMATS = ("txt", "md", "docx", "pdf", "json")
+__version__ = "1.2.0"
+
+VALID_FORMATS = ("txt", "md", "docx", "pdf", "json", "html", "xlsx", "anki")
 VALID_THEMES = ("dark", "light")
 VALID_SPLIT_BY = ("chapter", "type")
-VALID_RANGE_MODES = ("all", "chapters", "types", "easy")
+VALID_RANGE_MODES = ("all", "chapters", "dirs", "types", "easy")
 
 
 @dataclass
@@ -20,6 +22,7 @@ class AppConfig:
     # 导出格式与文件组织
     export_formats: List[str] = field(default_factory=lambda: ["txt", "md"])
     export_no_answer_edition: bool = False
+    no_answer_append_answer_key: bool = False
     bulk_files: bool = False
     bulk_split_by: str = "chapter"
     save_path: str = "out"
@@ -44,6 +47,9 @@ class AppConfig:
     request_timeout: int = 20
     poll_interval_sec: float = 2.0
     max_retries: int = 2
+    scan_concurrency: int = 5
+    image_download_concurrency: int = 6
+    continue_on_batch_error: bool = True
     auto_clean_temp_tests: bool = True
     proxy: str = ""
 
@@ -70,10 +76,12 @@ def render_commented_yaml(cfg: AppConfig) -> str:
         f"theme: {_yaml_scalar(cfg.theme)}",
         "",
         "# -------------------- 导出格式与文件组织 --------------------",
-        "# 导出格式列表（支持多选），可选: [txt, md, docx, pdf, json]",
+        "# 导出格式列表（支持多选），可选: [txt, md, docx, pdf, json, html, xlsx, anki]",
         f"export_formats: {fmt_list}",
         "# 是否同时生成无答案刷题版（隐藏正确答案与解析，适用于 txt/md/docx/pdf）",
         f"export_no_answer_edition: {_yaml_scalar(bool(cfg.export_no_answer_edition))}",
+        "# 无答案刷题版是否在文末附「参考答案速查表」",
+        f"no_answer_append_answer_key: {_yaml_scalar(bool(cfg.no_answer_append_answer_key))}",
         "# 是否以散装分文件形式保存（true: 按章节或题型拆分为多个文件，false: 合并为单文件）",
         f"bulk_files: {_yaml_scalar(bool(cfg.bulk_files))}",
         "# 散装分文件时的拆分依据，可选: [chapter, type]（chapter=按章节，type=按题型）",
@@ -102,7 +110,7 @@ def render_commented_yaml(cfg: AppConfig) -> str:
         f"pdf_font_path: {_yaml_scalar(cfg.pdf_font_path)}",
         "",
         "# -------------------- 导出范围默认设置 --------------------",
-        "# 默认导出范围模式，可选: [all, chapters, types, easy]",
+        "# 默认导出范围模式，可选: [all, chapters, dirs, types, easy]",
         f"default_range_mode: {_yaml_scalar(cfg.default_range_mode)}",
         "# 全量导出时，是否额外按难度/题型补充抓取未归入文件夹的散题",
         f"include_unclassified_extra: {_yaml_scalar(bool(cfg.include_unclassified_extra))}",
@@ -116,6 +124,12 @@ def render_commented_yaml(cfg: AppConfig) -> str:
         f"poll_interval_sec: {_yaml_scalar(float(cfg.poll_interval_sec))}",
         "# 单批次失败最大重试次数",
         f"max_retries: {_yaml_scalar(int(cfg.max_retries))}",
+        "# 课程题量并发扫描线程数（1-16）",
+        f"scan_concurrency: {_yaml_scalar(int(cfg.scan_concurrency))}",
+        "# 图片并发下载线程数（1-16）",
+        f"image_download_concurrency: {_yaml_scalar(int(cfg.image_download_concurrency))}",
+        "# 单批次连续失败时是否跳过该批并保留其余已抓题目",
+        f"continue_on_batch_error: {_yaml_scalar(bool(cfg.continue_on_batch_error))}",
         "# 每批抓取完成后是否自动删除账号中的临时自测卷",
         f"auto_clean_temp_tests: {_yaml_scalar(bool(cfg.auto_clean_temp_tests))}",
         "# HTTP/HTTPS 代理地址（如 http://127.0.0.1:7890，留空表示不使用代理）",
@@ -190,6 +204,7 @@ def validate_config_dict(raw: dict[str, Any]) -> AppConfig:
         theme=theme,
         export_formats=export_formats,
         export_no_answer_edition=_as_bool(merged["export_no_answer_edition"], "export_no_answer_edition"),
+        no_answer_append_answer_key=_as_bool(merged["no_answer_append_answer_key"], "no_answer_append_answer_key"),
         bulk_files=_as_bool(merged["bulk_files"], "bulk_files"),
         bulk_split_by=bulk_split_by,
         save_path=save_path,
@@ -208,6 +223,9 @@ def validate_config_dict(raw: dict[str, Any]) -> AppConfig:
         request_timeout=_as_int(merged["request_timeout"], "request_timeout", min_val=1),
         poll_interval_sec=_as_float(merged["poll_interval_sec"], "poll_interval_sec", min_val=0.5),
         max_retries=_as_int(merged["max_retries"], "max_retries", min_val=1),
+        scan_concurrency=_as_int(merged["scan_concurrency"], "scan_concurrency", min_val=1, max_val=16),
+        image_download_concurrency=_as_int(merged["image_download_concurrency"], "image_download_concurrency", min_val=1, max_val=16),
+        continue_on_batch_error=_as_bool(merged["continue_on_batch_error"], "continue_on_batch_error"),
         auto_clean_temp_tests=_as_bool(merged["auto_clean_temp_tests"], "auto_clean_temp_tests"),
         proxy=str(merged["proxy"] or "").strip(),
     )
