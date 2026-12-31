@@ -20,6 +20,8 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - name: Set up Python 3.13
         uses: actions/setup-python@v5
@@ -65,38 +67,54 @@ jobs:
           EVENT_NAME: ${{ github.event_name }}
           REF_NAME: ${{ github.ref_name }}
           INPUT_TAG: ${{ inputs.tag }}
+          REPO: ${{ github.repository }}
           EXE_SHA256: ${{ steps.checksum.outputs.sha256 }}
         run: |
           $ErrorActionPreference = 'Stop'
           $tag = if ($env:EVENT_NAME -eq 'push') { $env:REF_NAME } else { $env:INPUT_TAG }
           if (-not $tag) { throw 'Release tag is empty' }
+          $ver = $tag -replace '^v', ''
 
-          $notesLines = @(
-            '## Chaoxing-QuizKit',
-            '',
-            '超星学习通个人课程自测题库导出工具箱（TUI 交互界面 + 图文多格式导出）。',
-            '',
-            '### 主要特性',
-            '- 个人课表精准识别、多线程并发扫描自测题量（区分 0 题与扫描失败）与会话过期平滑重登',
-            '- 导出前题库概览与精细筛选（全部 / 章节 / 小节文件夹 / 题型 / 难度），支持多课程批量队列导出与单批失败容错',
-            '- 支持 8 种导出格式：TXT / Markdown / Word (.docx) / PDF (.pdf) / 交互式刷题网页 (.html) / Excel (.xlsx) / Anki 记忆卡片 (.tsv) / JSON',
-            '- 可选无答案刷题版（支持文末附参考答案速查表）及按章节/题型拆分，PDF 内置章节书签、页眉页码与防跨页',
-            '- 按纯课程名归档至 `out/<课程名>/`，同名不同课程自动分目录防覆盖；支持本地 JSON 离线二次转换（TUI 历史页 & CLI `convert` 子命令）',
-            '- 默认并发下载题目/答案/解析图片到本地，直接内嵌至 Word / PDF / Markdown 及单文件 HTML（base64 离线可读）',
-            '- 可视化配置中心（快捷配置 / 完整配置 / YAML 编辑）与亮/暗主题切换（`Ctrl+T`）',
-            '- 不保存账号密码或 Cookie，登录全程 HTTPS 加密传输，本地仅输出脱敏滚动运行日志 `logs/quizkit.log`',
-            '',
-            '### 使用方式',
-            '- **TUI 交互界面**：下载 `Chaoxing-QuizKit.exe` 放到任意目录后双击运行即可（Windows 64 位，无需 Python 环境）。',
-            '- **CLI 离线转换**：`Chaoxing-QuizKit.exe convert out/课程名/课程名.json -f html,xlsx,anki,pdf --no-answer --append-answer-key`',
-            '',
-            '### SHA256 校验值',
-            '```text',
-            "$($env:EXE_SHA256)  Chaoxing-QuizKit.exe",
-            '```'
-          )
+          # 查找上一个版本 tag 用于生成 Full Changelog 对比链接
+          $allTags = @(git tag --sort=-v:refname | Where-Object { $_ -and $_ -ne $tag })
+          $prevTag = $allTags | Select-Object -First 1
+
+          # 从 CHANGELOG.md 提取当前版本的增量更新说明
+          $sectionLines = @()
+          if (Test-Path 'CHANGELOG.md') {
+            $clText = [System.IO.File]::ReadAllText((Resolve-Path 'CHANGELOG.md').Path, [System.Text.UTF8Encoding]::new($false))
+            $lines = $clText -split "`r?`n"
+            $inSection = $false
+            $headerRegex = "^##\s+\[?$([regex]::Escape($ver))\]?(\s|$)"
+            foreach ($line in $lines) {
+              if (-not $inSection) {
+                if ($line -match $headerRegex) {
+                  $inSection = $true
+                }
+                continue
+              }
+              if ($line -match '^##\s+' -or $line -match '^\[[^\]]+\]:\s+https?://') {
+                break
+              }
+              $sectionLines += $line
+            }
+          }
+
+          $changelogBody = ($sectionLines -join "`n").Trim()
+          if (-not $changelogBody) {
+            Write-Host "CHANGELOG.md section for $tag not found, falling back to GitHub generated notes."
+            $genArgs = @('api', "repos/$($env:REPO)/releases/generate-notes", '-f', "tag_name=$tag")
+            if ($prevTag) { $genArgs += @('-f', "previous_tag_name=$prevTag") }
+            $changelogBody = (gh @genArgs --jq '.body').Trim()
+          }
+
+          $notesParts = @($changelogBody, '', '### 📦 下载与校验', '- **TUI 交互界面**：下载 `Chaoxing-QuizKit.exe` 双击运行即可（Windows 64 位，无需 Python 环境）。', '- **CLI 离线转换**：`Chaoxing-QuizKit.exe convert out/课程名/课程名.json -f html,xlsx,anki,pdf --no-answer --append-answer-key`', '', '```text', "$($env:EXE_SHA256)  Chaoxing-QuizKit.exe", '```')
+          if ($prevTag) {
+            $notesParts += @('', "**Full Changelog**: https://github.com/$($env:REPO)/compare/$prevTag...$tag")
+          }
+
           $notesFile = Join-Path $env:RUNNER_TEMP 'release-notes.md'
-          [System.IO.File]::WriteAllText($notesFile, ($notesLines -join "`n"), [System.Text.UTF8Encoding]::new($false))
+          [System.IO.File]::WriteAllText($notesFile, ($notesParts -join "`n"), [System.Text.UTF8Encoding]::new($false))
 
           $ErrorActionPreference = 'Continue'
           gh release view $tag 2>$null | Out-Null
