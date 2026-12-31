@@ -38,7 +38,7 @@ jobs:
         shell: pwsh
         run: |
           python -m py_compile main.py tui_app.py tui_modals.py config.py exporter.py exporters_extra.py chaoxing_client.py
-          pytest -q
+          python -m pytest -q
 
       - name: Build single-file EXE
         shell: pwsh
